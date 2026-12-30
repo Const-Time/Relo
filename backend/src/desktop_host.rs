@@ -118,6 +118,16 @@ pub fn resolve_target_monitor(
     monitors: &[DesktopMonitorInfo],
     monitor_id: Option<&str>,
 ) -> Option<DesktopMonitorInfo> {
+    resolve_target_monitor_with_fallback(monitors, monitor_id, false)
+}
+
+/// A screen-off takeover supplies a fallback when an output disappears. It
+/// must not redirect an explicit, still-live output or the combined desktop.
+pub(crate) fn resolve_target_monitor_with_fallback(
+    monitors: &[DesktopMonitorInfo],
+    monitor_id: Option<&str>,
+    prefer_virtual_fallback: bool,
+) -> Option<DesktopMonitorInfo> {
     if let Some(tid) = monitor_id.map(str::trim).filter(|s| !s.is_empty()) {
         if tid == ALL_MONITORS_TARGET_ID {
             if let Some(all) = compute_virtual_desktop_bounds(monitors) {
@@ -126,6 +136,11 @@ pub fn resolve_target_monitor(
         } else if let Some(found) = monitors.iter().find(|m| m.id == tid) {
             return Some(found.clone());
         }
+    }
+    if prefer_virtual_fallback
+        && let Some(virtual_screen) = monitors.iter().find(|m| m.is_virtual)
+    {
+        return Some(virtual_screen.clone());
     }
     monitors
         .iter()
@@ -1105,6 +1120,36 @@ impl WinTouchState {
         }
         frame
     }
+}
+
+/// Assign the same target IDs for enumeration, capture and input. Keep all live
+/// outputs, even when the primary is virtual and the other is a VM console.
+#[cfg(any(target_os = "windows", test))]
+fn ordered_windows_monitors(
+    mut raw_list: Vec<(DesktopMonitorInfo, String)>,
+) -> Vec<DesktopMonitorInfo> {
+    raw_list.sort_by(|a, b| {
+        b.0.is_primary
+            .cmp(&a.0.is_primary)
+            .then_with(|| a.0.origin_x.cmp(&b.0.origin_x))
+            .then_with(|| a.0.origin_y.cmp(&b.0.origin_y))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    raw_list
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (mut m, _))| {
+            m.id = format!("display-{idx}");
+            m.name = if m.is_virtual {
+                format!("Display {} (Virtual)", idx + 1)
+            } else if m.is_primary {
+                format!("Display {} (Primary)", idx + 1)
+            } else {
+                format!("Display {}", idx + 1)
+            };
+            m
+        })
+        .collect()
 }
 
 /// Computes a deterministic 64-bit FNV-1a signature over a monitor topology slice so hosts can
@@ -2165,6 +2210,15 @@ pub struct DesktopPermissionStatus {
     pub macos_outside_applications: bool,
 }
 
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WindowsVirtualControls {
+    pub resolutions: Vec<(u32, u32)>,
+    pub scale_percent: Option<u32>,
+    pub scale_options: Vec<u32>,
+    pub console_preserved: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VirtualDisplayHostStatus {
     pub supported: bool,
@@ -2179,6 +2233,18 @@ pub struct VirtualDisplayHostStatus {
     pub physical_display_count: u32,
     pub virtual_display_count: u32,
     pub basic_display_only: bool,
+    #[cfg(target_os = "windows")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_device_problem: Option<u32>,
+    #[cfg(target_os = "windows")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_virtual_resolution: Option<(u32, u32)>,
+    #[cfg(target_os = "windows")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_virtual_controls: Option<WindowsVirtualControls>,
+    #[cfg(target_os = "windows")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_driver_alternative: Option<String>,
     pub headless_takeover_active: bool,
     pub headless_auto_enabled: bool,
     pub can_silent_install: bool,
@@ -4849,6 +4915,90 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_virtual_primary_keeps_qemu_console_reachable() {
+        let main = DesktopMonitorInfo {
+            id: String::new(),
+            name: String::new(),
+            width: 1920,
+            height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: true,
+            native_id: 251,
+        };
+        let console = DesktopMonitorInfo {
+            width: 1280,
+            height: 800,
+            origin_x: -1280,
+            is_primary: false,
+            is_virtual: false,
+            native_id: 1,
+            ..main.clone()
+        };
+        let mut raw = vec![(console, "DISPLAY1".into()), (main, "DISPLAY251".into())];
+        for _ in 0..2 {
+            let monitors = ordered_windows_monitors(raw.clone());
+            assert_eq!(monitors.len(), 2);
+            assert_eq!(monitors[0].id, "display-0");
+            assert_eq!(
+                resolve_target_monitor(&monitors, None).unwrap().native_id,
+                251
+            );
+            for takeover in [false, true] {
+                let route = |id| {
+                    resolve_target_monitor_with_fallback(&monitors, Some(id), takeover).unwrap()
+                };
+                for id in [
+                    "display-1",
+                    "display-0",
+                    "display-1",
+                    ALL_MONITORS_TARGET_ID,
+                ] {
+                    let output = route(id);
+                    assert_eq!(output.id, id);
+                    match id {
+                        "display-1" => {
+                            assert_eq!(output.native_id, 1);
+                            assert_eq!(output.effective_pixel_resolution(), (1280, 800));
+                            assert_eq!(
+                                map_pointer_to_monitor(&output, 65535, 65535),
+                                (-1.0, 799.0)
+                            );
+                        }
+                        "display-0" => {
+                            assert_eq!(output.native_id, 251);
+                            assert_eq!(output.effective_pixel_resolution(), (1920, 1080));
+                        }
+                        _ => assert_eq!(
+                            (output.origin_x, output.width, output.height),
+                            (-1280, 3200, 1080)
+                        ),
+                    }
+                }
+            }
+            // A disappeared target may use the virtual fallback even while
+            // Windows still reports the old console as primary.
+            let mut before_promotion = monitors;
+            before_promotion[0].is_primary = false;
+            before_promotion[1].is_primary = true;
+            for (takeover, expected) in [(false, 1), (true, 251)] {
+                let missing = resolve_target_monitor_with_fallback(
+                    &before_promotion,
+                    Some("display-9"),
+                    takeover,
+                )
+                .unwrap();
+                assert_eq!(missing.native_id, expected);
+            }
+            raw.reverse();
+        }
     }
 
     #[test]

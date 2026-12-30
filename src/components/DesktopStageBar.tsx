@@ -1,4 +1,5 @@
 import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -7,9 +8,12 @@ import {
   capturePointerSafe,
   copyTextSafe,
   getCurrentWindowLabel,
+  isIosClient,
   isWebControllerRuntime,
   remoteApi,
 } from "../api/remote";
+import { CameraShareButton } from "./CameraShareButton";
+import type { RetinaControl } from "../utils/windowsRetina";
 import { KrSelect } from "./KrSelect";
 import { PluginSlotMount } from "../plugins/PluginSlotMount";
 import { isDesktopUnlockHostKind } from "../utils/desktopUnlock";
@@ -292,6 +296,7 @@ export interface DesktopStageBarProps {
   onChangeAutoUnlock?: (enabled: boolean, password: string) => void;
   onTriggerAutoUnlockNow?: () => void;
   fitWindowResolution?: boolean;
+  retina?: RetinaControl;
   onChangeFitWindowResolution?: (enabled: boolean, restoreHostResolution?: boolean) => void;
   hiDpiOverride?: boolean;
   onChangeHiDpiOverride?: (enabled: boolean) => void;
@@ -601,6 +606,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onChangeAutoUnlock,
     onTriggerAutoUnlockNow,
     fitWindowResolution = false,
+    retina,
     onChangeFitWindowResolution,
     hiDpiOverride,
     onChangeHiDpiOverride,
@@ -807,6 +813,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   }, [activeHost?.host_id]);
   const [viewBarHidden, setViewBarHidden] = useState(false);
   const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
+  const [displayModesUnavailable, setDisplayModesUnavailable] = useState(false);
+  const [displayModesAttempt, setDisplayModesAttempt] = useState(0);
   const [switchingDisplayRes, setSwitchingDisplayRes] = useState(false);
   const [virtualDispHiDpi, setVirtualDispHiDpi] = useState<boolean>(() =>
     shouldAutoEnableHiDpi(isMacTarget)
@@ -918,7 +926,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
   useEffect(() => {
     setDisplayModesInfo(null);
-  }, [activeHost?.host_id, activeTarget?.id]);
+    setDisplayModesUnavailable(false);
+  }, [activeHost?.host_id, activeTarget?.id, activeTarget?.capabilities.desktop?.is_virtual]);
 
   useEffect(() => {
     return subscribeDisplaySystemScaleChanges(() => {
@@ -954,10 +963,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     void remoteApi
       .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
       .then((info) => {
-        if (!cancelled) setDisplayModesInfo(info);
+        if (!cancelled) {
+          setDisplayModesUnavailable(false);
+          setDisplayModesInfo(info);
+        }
       })
       .catch(() => {
         if (cancelled) return;
+        setDisplayModesUnavailable(true);
         const [cw, ch] = activeTarget.resolution;
         const std: Array<[number, number]> = [
           [3840, 2160],
@@ -974,7 +987,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             (isVirt || (w <= cw && h <= ch)) &&
             arr.findIndex(([x, y]) => x === w && y === h) === idx
         );
-        setDisplayModesInfo({
+        // Preserve the last confirmed scale and modes for the same screen.
+        setDisplayModesInfo((prev) => prev?.target_id === activeTarget.id &&
+          prev.current[0] === cw && prev.current[1] === ch ? prev : {
           target_id: activeTarget.id,
           current: [cw, ch],
           original: [cw, ch],
@@ -1000,6 +1015,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     activeTarget?.resolution[0],
     activeTarget?.resolution[1],
     displayModesRefreshNonce,
+    displayModesAttempt,
   ]);
 
   const matchedModes =
@@ -1044,6 +1060,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
   const handleToggleHostHiDpi = () => {
     if (!activeHost || !activeTarget || switchingDisplayRes || !isTargetRunning) return;
+    if (retina?.enabled) retina.onChange(false, false);
     const cur = matchedModes?.current ?? activeTarget.resolution;
     const reqW = cur[0] || activeTarget.resolution[0] || 1920;
     const reqH = cur[1] || activeTarget.resolution[1] || 1080;
@@ -1138,6 +1155,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
   const handleSelectHostSystemScale = (pct: number) => {
     if (!activeHost || !activeTarget || switchingDisplayRes || !isTargetRunning) return;
+    if (retina?.enabled) retina.onChange(false, false);
     const cur = matchedModes?.current ?? activeTarget.resolution;
     const reqW = cur[0] || activeTarget.resolution[0] || 0;
     const reqH = cur[1] || activeTarget.resolution[1] || 0;
@@ -1161,12 +1179,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       )
       .then(({ detail, fresh }) => {
         if (fresh) setDisplayModesInfo(fresh);
+        setDisplayModesUnavailable(!fresh);
         const applied = fresh?.current ?? [reqW, reqH];
         const actualHiDpi =
           fresh?.current_hi_dpi !== undefined
             ? Boolean(fresh.current_hi_dpi)
             : typeof detail === "string" && detail.includes("(HiDPI)");
-        const appliedPct = fresh?.current_scale_percent ?? pct;
+        const appliedPct = fresh?.current_scale_percent;
         onChangeHiDpiOverride?.(actualHiDpi);
         onDisplayResolutionApplied?.();
         onSyncAppliedDisplayState?.({
@@ -1175,7 +1194,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           hiDpi: actualHiDpi,
           supportsHiDpi: fresh?.supports_hi_dpi,
         });
-        if (systemScalePersistEnabled) {
+        if (appliedPct == null) {
+          onShowToast?.(t("stage.displaySettingsUnavailable"));
+        } else if (appliedPct !== pct) {
+          onShowToast?.(t("stage.errSystemScaleUnavailable"));
+        } else if (systemScalePersistEnabled) {
           saveDisplaySystemScale(
             activeHost.host_id,
             activeTarget.id,
@@ -1269,6 +1292,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const handleSelectHostDisplayRes = (rawVal: string, explicitHiDpi?: boolean | null) => {
     if (!activeHost || !activeTarget || switchingDisplayRes) return;
     if (rawVal === "fit_window") {
+      if (retina) {
+        retina.onChange(true);
+        return;
+      }
       if (onRequestDisplayResolution) {
         setOpenMenu("none");
         onRequestDisplayResolution({
@@ -1970,6 +1997,125 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         btn.blur();
       }
     }
+  };
+
+  const renderRetinaToggle = () => retina && (
+    <div className="kr-pro-inline-row">
+      <div style={{ minWidth: 0 }}>
+        <div style={{ fontSize: 12, fontWeight: 600 }}>{t("stage.retinaFit")}</div>
+        <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+          {retina.enabled && retina.limited
+            ? t("stage.retinaFitLimited")
+            : t("stage.retinaFitHint")}
+          {retina.enabled && retina.pixelPercent != null && (
+            <div>{t("stage.retinaPixelRatio", { percent: retina.pixelPercent })}</div>
+          )}
+        </div>
+      </div>
+      <Switch
+        aria-label={t("stage.retinaFit")}
+        checked={retina.enabled}
+        disabled={!isTargetRunning || switchingDisplayRes}
+        onCheckedChange={(checked) => retina.onChange(checked)}
+      />
+    </div>
+  );
+
+  const renderHostResolutionSelect = () => {
+    if (!activeTarget) return null;
+    return (
+      <>
+        <div className="kr-pro-inline-row">
+          <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+            {t("stage.proHostDisplayResLabel")}
+          </span>
+          {(() => {
+            const cur = matchedModes?.current ?? activeTarget.resolution;
+            const orig = matchedModes?.original ?? activeTarget.resolution;
+            const modes = matchedModes?.modes ?? [
+              { width: orig[0], height: orig[1], is_native: true },
+            ];
+            const hasCurrentInList =
+              (cur[0] === orig[0] && cur[1] === orig[1]) ||
+              modes.some((m) => m.width === cur[0] && m.height === cur[1]);
+            const selectVal = fitWindowResolution
+              ? "fit_window"
+              : cur[0] === orig[0] && cur[1] === orig[1]
+                ? "restore"
+                : `${cur[0]}x${cur[1]}`;
+            const resOptions = [
+              {
+                value: "fit_window",
+                label: fitWindowResolution
+                  ? t("stage.proHostDisplayResFitWindowActive", {
+                      w: cur[0],
+                      h: cur[1],
+                    })
+                  : t("stage.proHostDisplayResFitWindow"),
+              },
+              {
+                value: "restore",
+                label: t("stage.proHostDisplayResRestore", {
+                  w: orig[0],
+                  h: orig[1],
+                }),
+              },
+              ...(!fitWindowResolution && !hasCurrentInList
+                ? [
+                    {
+                      value: `${cur[0]}x${cur[1]}`,
+                      label: `${cur[0]}×${cur[1]}${effectiveHiDpiEnabled ? " (HiDPI)" : ""}`,
+                    },
+                  ]
+                : []),
+              ...modes
+                .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
+                .map((m) => ({
+                  value: `${m.width}x${m.height}`,
+                  label: `${m.width}×${m.height}${
+                    hostSupportsHiDpi &&
+                    m.has_hi_dpi &&
+                    (effectiveHiDpiEnabled || !m.has_lo_dpi)
+                      ? " (HiDPI)"
+                      : ""
+                  }`,
+                })),
+            ];
+            return (
+              <KrSelect
+                ariaLabel={t("stage.proHostDisplayResLabel")}
+                className="kr-input"
+                disabled={!isTargetRunning || switchingDisplayRes}
+                value={selectVal}
+                onChange={(val) => handleSelectHostDisplayRes(val)}
+                options={resOptions}
+                style={{
+                  height: 26,
+                  minHeight: 26,
+                  padding: "0 8px",
+                  fontSize: 11.5,
+                  width: 166,
+                }}
+              />
+            );
+          })()}
+        </div>
+        {displayModesUnavailable && (
+          <div className="kr-pro-inline-row" role="status">
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {t("stage.displaySettingsUnavailable")}
+            </span>
+            <Button type="button" variant="outline" size="xs" disabled={switchingDisplayRes}
+              onClick={() => {
+                setDisplayModesUnavailable(false);
+                setDisplayModesAttempt((v) => v + 1);
+              }}>
+              {t("desk.refresh")}
+            </Button>
+          </div>
+        )}
+      </>
+    );
   };
 
   return (
@@ -3737,7 +3883,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     }
                   >
                     <span>
-                      {isOneToOneFullscreen
+                      {retina?.enabled
+                        ? retina.pixelPercent != null && retina.pixelPercent < 100
+                          ? `Retina · ${retina.pixelPercent}%`
+                          : "Retina"
+                        : isOneToOneFullscreen
                         ? t("stage.oneToOneFullscreenBtn")
                         : stageScaleMode === "actual_1_1"
                         ? "1:1"
@@ -3757,7 +3907,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       style={{
                         right: 0,
                         top: 34,
-                        width: 316,
+                        width: 336,
+                        maxHeight: "calc(100vh - 58px)",
+                        overflowY: "auto",
                         maxWidth: "calc(100vw - 24px)",
                         display: "flex",
                         flexDirection: "column",
@@ -3815,6 +3967,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           {t("stage.scaleCustomBtn")}
                         </Button>
                       </div>
+                      {renderRetinaToggle()}
                       {stageScaleMode === "cover" && (
                         <div style={{ fontSize: 10.5, color: "var(--text-muted)", lineHeight: 1.35 }}>
                           {t("stage.scaleCoverHint")}
@@ -3868,6 +4021,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             <Button variant="outline" size="xs"
                               key={preset}
                               type="button"
+                              aria-label={`${t("stage.scaleSectionTitle")} ${Math.round(preset * 100)}%`}
+                              aria-pressed={activePreset}
                               className={`kr-pro-chip-btn${activePreset ? " active" : ""}`}
                               onClick={() => onChangeCustomPhysicalScale?.(preset)}
                             >
@@ -3911,6 +4066,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         !isAllDisplaysTarget(activeTarget) && (
                           <>
                             <div className="kr-pro-divider" />
+                            {renderHostResolutionSelect()}
                             <div className="kr-pro-cc-head">
                               <span>{t("stage.systemScaleSectionTitle")}</span>
                               <span
@@ -3926,6 +4082,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                         ? ` (${t("stage.systemScaleRecommendedTag")})`
                                         : ""
                                     }`
+                                  : displayModesUnavailable
+                                  ? "—"
                                   : matchedModes != null
                                   ? t("stage.hiDpiUnsupportedBadge")
                                   : "…"}
@@ -3957,6 +4115,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                         variant="outline"
                                         size="xs"
                                         key={pct}
+                                        aria-label={`${t("stage.systemScaleSectionTitle")} ${pct}%`}
+                                        aria-pressed={activePct}
                                         type="button"
                                         disabled={!isTargetRunning || switchingDisplayRes}
                                         title={
@@ -3972,7 +4132,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                     );
                                   })}
                                 </div>
-                                <div className="kr-pro-inline-row">
+                                {!retina?.enabled && <div className="kr-pro-inline-row">
                                   <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                                     {t("stage.systemScalePersistToggle")}
                                   </span>
@@ -3992,10 +4152,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                       ? "ON"
                                       : "OFF"}
                                   </Button>
-                                </div>
+                                </div>}
                               </>
                             ) : (
-                              matchedModes != null && (
+                              matchedModes != null && !displayModesUnavailable && (
                                 <div
                                   style={{
                                     fontSize: 10.5,
@@ -4003,7 +4163,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                     lineHeight: 1.35,
                                   }}
                                 >
-                                  {t("stage.systemScaleUnsupportedHint")}
+                                  {t(activeTarget.capabilities.node_kind === "windows_desktop"
+                                    ? "kuku.headlessVddScaleLocked" : "stage.systemScaleUnsupportedHint")}
                                 </div>
                               )
                             )}
@@ -4014,6 +4175,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         activeTarget &&
                         activeTarget.id !== "all" &&
                         !isAllDisplaysTarget(activeTarget) &&
+                        !retina &&
                         onChangeFitWindowResolution && (
                           <div className="kr-pro-inline-row">
                             <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
@@ -4314,6 +4476,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   )}
                 </Button>
               )}
+              {isMacClient && !isIosClient() && !isWebRuntime && !viewOnlyMode && !blackoutEnabled &&
+                activeHost?.connected && activeTarget &&
+                (activeTarget.capabilities.node_kind === "windows_desktop" ||
+                  (isDesktopTarget && /^win/i.test(activeHost.host_platform))) && (
+                  <CameraShareButton key={activeSessionKey} host={activeHost}
+                    targetId={activeTarget.id} t={t} toast={onShowToast}
+                    onOpen={() => setOpenMenu("none")} />
+                )}
               <PluginSlotMount
                 slotId="stage.toolbar"
                 variant="stage-bar"
@@ -4715,81 +4885,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       activeTarget.id !== "all" &&
                       !isAllDisplaysTarget(activeTarget) && (
                       <>
-                        <div className="kr-pro-inline-row">
-                          <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                            {t("stage.proHostDisplayResLabel")}
-                          </span>
-                          {(() => {
-                            const cur = matchedModes?.current ?? activeTarget.resolution;
-                            const orig = matchedModes?.original ?? activeTarget.resolution;
-                            const modes = matchedModes?.modes ?? [
-                              { width: orig[0], height: orig[1], is_native: true },
-                            ];
-                            const hasCurrentInList =
-                              (cur[0] === orig[0] && cur[1] === orig[1]) ||
-                              modes.some((m) => m.width === cur[0] && m.height === cur[1]);
-                            const selectVal = fitWindowResolution
-                              ? "fit_window"
-                              : cur[0] === orig[0] && cur[1] === orig[1]
-                                ? "restore"
-                                : `${cur[0]}x${cur[1]}`;
-                            const resOptions = [
-                              {
-                                value: "fit_window",
-                                label: fitWindowResolution
-                                  ? t("stage.proHostDisplayResFitWindowActive", {
-                                      w: cur[0],
-                                      h: cur[1],
-                                    })
-                                  : t("stage.proHostDisplayResFitWindow"),
-                              },
-                              {
-                                value: "restore",
-                                label: t("stage.proHostDisplayResRestore", {
-                                  w: orig[0],
-                                  h: orig[1],
-                                }),
-                              },
-                              ...(!fitWindowResolution && !hasCurrentInList
-                                ? [
-                                    {
-                                      value: `${cur[0]}x${cur[1]}`,
-                                      label: `${cur[0]}×${cur[1]}${effectiveHiDpiEnabled ? " (HiDPI)" : ""}`,
-                                    },
-                                  ]
-                                : []),
-                              ...modes
-                                .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
-                                .map((m) => ({
-                                  value: `${m.width}x${m.height}`,
-                                  label: `${m.width}×${m.height}${
-                                    hostSupportsHiDpi &&
-                                    m.has_hi_dpi &&
-                                    (effectiveHiDpiEnabled || !m.has_lo_dpi)
-                                      ? " (HiDPI)"
-                                      : ""
-                                  }`,
-                                })),
-                            ];
-                            return (
-                              <KrSelect
-                                ariaLabel={t("stage.proHostDisplayResLabel")}
-                                className="kr-input"
-                                disabled={!isTargetRunning || switchingDisplayRes}
-                                value={selectVal}
-                                onChange={(val) => handleSelectHostDisplayRes(val)}
-                                options={resOptions}
-                                style={{
-                                  height: 26,
-                                  minHeight: 26,
-                                  padding: "0 8px",
-                                  fontSize: 11.5,
-                                  width: 166,
-                                }}
-                              />
-                            );
-                          })()}
-                        </div>
+                        {renderRetinaToggle()}
+                        {renderHostResolutionSelect()}
 
                         {systemScaleOptions.length > 1 && (
                           <>
@@ -4829,7 +4926,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               />
                             </div>
 
-                            {savedSystemScale?.applyOnConnect && (
+                            {!retina?.enabled && savedSystemScale?.applyOnConnect && (
                               <div
                                 className="kr-pro-inline-row"
                                 style={{
@@ -4874,6 +4971,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </>
                         )}
 
+                        {!displayModesUnavailable && matchedModes && systemScaleOptions.length < 2 &&
+                          activeTarget.capabilities.node_kind === "windows_desktop" && (
+                          <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4 }}>
+                            {t("stage.systemScaleSectionTitle")}{currentSystemScale ? " · " + currentSystemScale + "%" : ""} · {t("kuku.headlessVddScaleLocked")}
+                          </div>
+                        )}
+
                         {savedDisplayResPolicy && (
                           <div
                             className="kr-pro-inline-row"
@@ -4916,7 +5020,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </div>
                         )}
 
-                        {onChangeFitWindowResolution && (
+                        {!retina && onChangeFitWindowResolution && (
                           <div className="kr-pro-inline-row">
                             <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                               {t("stage.fitWindowResToggleLabel")}
@@ -5106,7 +5210,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               size="xs"
                               type="button"
                               aria-label="toggle-yuv444"
-                              disabled={!isTargetRunning || !supportsYuv444}
+                              disabled={!isTargetRunning || !supportsYuv444 || retina?.preferNative}
                               className={`kr-pro-mini-toggle${
                                 preferYuv444 && supportsYuv444 ? " active" : ""
                               }`}
@@ -5124,7 +5228,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             }}
                           >
                             {supportsYuv444
-                              ? t("stage.yuv444Hint")
+                              ? retina?.preferNative ? t("stage.retinaNativeHint") : t("stage.yuv444Hint")
                               : t("stage.yuv444UnsupportedHint")}
                           </span>
                         </div>

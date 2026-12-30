@@ -41,7 +41,9 @@ if [[ "${KUKU_SKIP_APP_RESIGN:-0}" != "1" ]]; then
 
   echo "==> Signing KuKu Remote.app with Identifier=${BUNDLE_ID} (identity: $SIGN_IDENTITY)..."
   find "$APP_PATH" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
-  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_PATH"
+  # The mux helper and its dylibs are signed separately and do not need camera access.
+  codesign --force --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" \
+    --entitlements "$REPO_ROOT/src-tauri/camera.entitlements.plist" "$APP_PATH"
   codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 else
   echo "==> Reusing pre-bundled & verified KuKu Remote.app signature (KUKU_SKIP_APP_RESIGN=1)..."

@@ -301,10 +301,10 @@ jobs:
 
             ./node_modules/.bin/tauri build --bundles app --target aarch64-apple-darwin -c '{"build":{"beforeBuildCommand":""}}'
             APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/macos/KuKu Remote.app"
-            install -m 0755 "target/aarch64-apple-darwin/release/kuku" "$APP_BUNDLE/Contents/MacOS/kuku"
+            install -m 0755 "out/kuku-darwin-arm64" "$APP_BUNDLE/Contents/MacOS/kuku"
             bash scripts/bundle-macos-kuku-mux.sh "$APP_BUNDLE"
             find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
-            codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" --entitlements src-tauri/camera.entitlements.plist "$APP_BUNDLE"
             codesign --verify --deep --strict "$APP_BUNDLE"
 
             tar -cf - -C "target/aarch64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-macos-arm64-${VER}.app.tar.gz"
@@ -417,10 +417,10 @@ jobs:
 
             ./node_modules/.bin/tauri build --bundles app --target x86_64-apple-darwin -c '{"build":{"beforeBuildCommand":""}}'
             APP_BUNDLE="target/x86_64-apple-darwin/release/bundle/macos/KuKu Remote.app"
-            install -m 0755 "target/x86_64-apple-darwin/release/kuku" "$APP_BUNDLE/Contents/MacOS/kuku"
+            install -m 0755 "out/kuku-darwin-x64" "$APP_BUNDLE/Contents/MacOS/kuku"
             bash scripts/bundle-macos-kuku-mux.sh "$APP_BUNDLE"
             find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
-            codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" --entitlements src-tauri/camera.entitlements.plist "$APP_BUNDLE"
             codesign --verify --deep --strict "$APP_BUNDLE"
 
             tar -cf - -C "target/x86_64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-macos-x64-${VER}.app.tar.gz"
@@ -558,6 +558,7 @@ jobs:
           cargo build --release -p kuku-cli
           cp target/release/kuku.exe out/kuku-windows-x64.exe
           if [[ "${{ needs.gate-and-ui.outputs.want_windows }}" == "true" ]]; then
+            node scripts/build-windows-camera.mjs
             ./node_modules/.bin/tauri build --bundles nsis,msi -c '{"build":{"beforeBuildCommand":""}}'
             cp target/release/bundle/nsis/*.exe out/KuKu-Remote-windows-x64-setup.exe
             cp target/release/bundle/msi/*.msi out/KuKu-Remote-windows-x64.msi
@@ -1257,7 +1258,7 @@ jobs:
           APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/macos/KuKu Remote.app"
           python3 scripts/check-store-compliance.py --dist dist --binary "$APP_BUNDLE/Contents/MacOS/kuku-remote-app"
           find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
-          codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" --entitlements src-tauri/camera.entitlements.plist "$APP_BUNDLE"
           codesign --verify --deep --strict "$APP_BUNDLE"
           tar -cf - -C "target/aarch64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-Store-macos-arm64-${VER}.app.tar.gz"
           KUKU_SKIP_APP_RESIGN=1 KUKU_APP_VERSION="$VER" bash scripts/package-remote-dmg.sh \

@@ -1328,6 +1328,9 @@ export interface AgentHostStatusView {
   lan_allow_overlay_mesh?: boolean;
   guard_banner_mode?: "lan_silent" | "always_show" | "always_silent" | string;
   mobile_guard_overlay_mode?: "expanded" | "collapsed" | "keep_alive_mini" | string;
+  allow_camera_uplink?: boolean;
+  camera_uplink_active?: boolean;
+  camera_uplink_supported?: boolean;
   allow_mic_uplink?: boolean;
   mic_uplink_supported?: boolean;
   mic_uplink_active?: boolean;
@@ -1942,10 +1945,20 @@ export interface VirtualDisplayHostStatus {
   physical_display_count: number;
   virtual_display_count: number;
   basic_display_only: boolean;
+  windows_device_problem?: number;
+  windows_virtual_resolution?: [number, number];
+  windows_virtual_controls?: {
+    resolutions: Array<[number, number]>;
+    scale_percent?: number | null;
+    scale_options: number[];
+    console_preserved: boolean;
+  };
+  windows_driver_alternative?: string;
   headless_takeover_active: boolean;
   headless_auto_enabled: boolean;
   can_silent_install: boolean;
-  status_code: "ready" | "driver_missing" | "driver_disabled" | "os_too_old" | "unsupported" | string;
+  status_code: "ready" | "driver_missing" | "driver_disabled" | "driver_no_output" |
+    "driver_no_modes" | "driver_problem" | "rdp_session" | "os_too_old" | "unsupported" | string;
   detail: string;
 }
 

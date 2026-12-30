@@ -104,7 +104,7 @@ pub fn classify_binary_frame(plain: &[u8]) -> FramePriorityClass {
                 | EXT_ID_PATH_COMMIT_V1
                 | EXT_ID_UDP_STATE_SYNC_V1 => FramePriorityClass::P0Critical,
                 EXT_ID_GFX_CURSOR_BITMAP_V1 => FramePriorityClass::P1InteractiveInput,
-                EXT_ID_GFX_TILE_PATCH_BATCH_V1 | EXT_ID_GFX_TILE_PATCH_BATCH_V2 => {
+                crate::camera::FRAME | EXT_ID_GFX_TILE_PATCH_BATCH_V1 | EXT_ID_GFX_TILE_PATCH_BATCH_V2 => {
                     FramePriorityClass::P3RealtimeMedia
                 }
                 EXT_ID_FILE_CHUNK_V1 => FramePriorityClass::P4BulkTransfer,

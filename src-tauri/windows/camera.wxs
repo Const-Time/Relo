@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="KuKuCameraSource" Guid="665E7F39-70E0-475B-B166-BEDD94D5C6DD" Win64="yes">
+        <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\{EBFE1E4A-F941-4187-A1F3-CC7A78E0F19C}\InprocServer32">
+          <RegistryValue Type="string" Value="[INSTALLDIR]camera\kuku_camera.dll" KeyPath="yes" />
+          <RegistryValue Name="ThreadingModel" Type="string" Value="Both" />
+        </RegistryKey>
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

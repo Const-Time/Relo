@@ -1,4 +1,5 @@
 import { DecisionDialog } from "./components/DecisionDialog";
+import { isWindowsVirtualScreen, shouldUseRetinaText } from "./utils/windowsRetina";
 import {
   buildUpdatedDesktopUnlockPreference,
   isDesktopUnlockHostKind,
@@ -213,6 +214,8 @@ import { CrashReportDialog } from "./components/CrashReportDialog";
 import { PanelErrorBoundary } from "./components/ErrorBoundary";
 import { AutoRollbackRecoveryDialog } from "./components/OtaRollbackFeedbackDialog";
 import { RemoteStageView } from "./components/RemoteStageView";
+import { CameraDesktopContext } from "./components/CameraShareButton";
+import { keepHiddenCameraSubscription, type CameraDesktop } from "./utils/cameraUplink";
 import { SshFallbackConfigModal } from "./components/SshFallbackConfigModal";
 import { extractSshHostHintFromEndpoints } from "./utils/sshFallbackError";
 import type { DeviceSshFallbackSummary } from "./types/remote";
@@ -1653,9 +1656,10 @@ export default function App() {
   const [customBitrateMbps, setCustomBitrateMbps] = useState<number | null>(
     () => initialStageDisplayPrefs.customBitrateMbps
   );
-  const [preferYuv444, setPreferYuv444] = useState<boolean>(
+  const [userPrefersYuv444, setPreferYuv444] = useState<boolean>(
     () => initialStageDisplayPrefs.preferYuv444
   );
+  const [retinaTextOverrides, setRetinaTextOverrides] = useState<Record<string, boolean>>({});
   const [dataSaver, setDataSaver] = useState<boolean>(
     () => initialStageDisplayPrefs.dataSaver
   );
@@ -1740,11 +1744,15 @@ export default function App() {
     () => measureViewerPhysicalScreen()
   );
   const [stageStreamHint, setStageStreamHint] = useState<{
+    retinaTextKey: string;
+    retinaNativeKey: string;
     forceNative1To1: boolean;
     minAutoShortPx: number;
     viewportPhysicalShortPx: number;
     viewportPhysicalLongPx: number;
   }>({
+    retinaTextKey: "",
+    retinaNativeKey: "",
     forceNative1To1: false,
     minAutoShortPx: 0,
     viewportPhysicalShortPx: 0,
@@ -7395,12 +7403,16 @@ export default function App() {
 
   const handleStageStreamHintChange = useCallback(
     (next: {
+      retinaTextKey: string;
+      retinaNativeKey: string;
       forceNative1To1: boolean;
       minAutoShortPx: number;
       viewportPhysicalShortPx: number;
       viewportPhysicalLongPx: number;
     }) => {
       setStageStreamHint((prev) =>
+        prev.retinaTextKey === next.retinaTextKey &&
+        prev.retinaNativeKey === next.retinaNativeKey &&
         prev.forceNative1To1 === next.forceNative1To1 &&
         prev.minAutoShortPx === next.minAutoShortPx &&
         prev.viewportPhysicalShortPx === next.viewportPhysicalShortPx &&
@@ -7420,6 +7432,50 @@ export default function App() {
   const mobileZoomForce1To1 = isMobileClient() && viewport.zoom >= 1.35;
   const forceNative1To1Stream =
     desktopScaleForce1To1 || mobileZoomForce1To1 || stageStreamHint.forceNative1To1;
+
+  const textPrefKey = `kuku.remote.retinaTextOff.v1:${activeHostId}`;
+  const retinaTextOptedOut = useMemo(() => {
+    if (textPrefKey in retinaTextOverrides) return !retinaTextOverrides[textPrefKey];
+    try {
+      return localStorage.getItem(textPrefKey) === "1";
+    } catch {
+      return false;
+    }
+  }, [textPrefKey, retinaTextOverrides]);
+  const activeRetinaKey = activeHostConnected && activeTarget && isWindowsVirtualScreen(activeTarget)
+    ? `${activeHostId}::${activeTarget.id}` : "";
+  const preferNativeRetina = !!activeRetinaKey && stageStreamHint.retinaNativeKey === activeRetinaKey;
+  // WKWebView can composite a single 5K VideoFrame directly in Canvas2D.
+  // Keep WebGL for dual-AVC chroma reconstruction and hybrid tiles. A live
+  // MediaRecorder must keep the same canvas until its recording ends.
+  const [recordingSurface, setRecordingSurface] = useState<boolean | null>(null);
+  const directRetinaVideo = recordingSurface ?? (preferNativeRetina && !hybridGfxEnabled);
+  const directRetinaVideoRef = useRef(directRetinaVideo);
+  const stageCanvasKey = canvasRemountKey * 2 + Number(directRetinaVideo);
+  const handleStageRecording = useCallback((active: boolean) => {
+    setRecordingSurface(active ? directRetinaVideoRef.current : null);
+  }, []);
+  useLayoutEffect(() => {
+    if (directRetinaVideoRef.current === directRetinaVideo) return;
+    directRetinaVideoRef.current = directRetinaVideo;
+    rebindCanvasBridgeRef.current?.();
+  }, [directRetinaVideo]);
+  const preferYuv444 = shouldUseRetinaText({
+    appliedKey: stageStreamHint.retinaTextKey,
+    activeKey: activeRetinaKey,
+    nativeKey: stageStreamHint.retinaNativeKey,
+    manual: userPrefersYuv444,
+    directLan: activeHostTransport === "direct_p2p" && Boolean(activeHost?.is_lan),
+    hardwareH264: videoDecoderMode !== "software" &&
+      localCodecSupport?.hardwareAcceleration === "prefer-hardware",
+    supports444: Boolean(activeTarget?.capabilities.media?.supports_yuv444),
+    hybrid: hybridGfxEnabled,
+    dataSaver,
+    optedOut: retinaTextOptedOut,
+    codec: preferredCodec,
+    preset: qualityPreset,
+    bitrateMbps: customBitrateMbps,
+  });
 
   const latestQualityWireOptionsRef = useRef<ResolveStreamQualityOptionsWithYuv444>({
     forceNative1To1: forceNative1To1Stream,
@@ -12053,11 +12109,17 @@ export default function App() {
     streamStats.h,
   ]);
 
-  const streamShouldRun =
-    (windowDocVisible || inSystemPip) &&
-    (windowView.kind === "vm" ||
-      Boolean(standaloneReq) ||
-      (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen)));
+  const [cameraDesktop, setCameraDesktop] = useState<CameraDesktop | null>(null);
+  const inStreamView = windowView.kind === "vm" || Boolean(standaloneReq) ||
+    (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen));
+  const streamShouldRun = (windowDocVisible || inSystemPip) && inStreamView;
+  const holdHiddenCamera = keepHiddenCameraSubscription(cameraDesktop, {
+    hostId: activeHostId, targetId: activeTargetId,
+    hidden: !windowDocVisible && !inSystemPip,
+    inStage: inStreamView && (windowView.kind !== "main" || mainWindowVisible),
+    connected: activeHostConnected,
+    controlAllowed: !viewOnlyMode && !blackoutEnabled,
+  });
   const [unlockPair, setUnlockPair] = useState<{ host: string; key: string } | null>(null);
   const [unlockIdentitySettledHost, setUnlockIdentitySettledHost] = useState<string | null>(null);
   const desktopUnlockStage =
@@ -12720,6 +12782,8 @@ export default function App() {
         setLiveYuv444(false);
       }
       setStageStreamHint({
+        retinaTextKey: "",
+        retinaNativeKey: "",
         forceNative1To1: false,
         minAutoShortPx: 0,
         viewportPhysicalShortPx: 0,
@@ -12748,13 +12812,27 @@ export default function App() {
       const prevSubHost = subscribedHostInWindowRef.current;
       const prevSubTarget = activeStreamTargetIdInSessionRef.current;
       if (prevSubHost) {
-        subscribedHostInWindowRef.current = null;
-        activeStreamTargetIdInSessionRef.current = null;
-        lastAppliedStreamQualityRef.current = null;
-        // Pause frame transmission ONLY when THIS window previously subscribed to the stream!
-        void remoteApi
-          .unsubscribeRemoteStream(prevSubHost, prevSubTarget, isDedicatedSlotWindow)
-          .catch(() => {});
+        const unsubscribe = () => {
+          if (subscribedHostInWindowRef.current !== prevSubHost ||
+              activeStreamTargetIdInSessionRef.current !== prevSubTarget) return;
+          subscribedHostInWindowRef.current = null;
+          activeStreamTargetIdInSessionRef.current = null;
+          lastAppliedStreamQualityRef.current = null;
+          void remoteApi
+            .unsubscribeRemoteStream(prevSubHost, prevSubTarget, isDedicatedSlotWindow)
+            .catch(() => {});
+        };
+        // UnsubscribeStream also tears down KuKu Camera on Windows. Switching
+        // macOS Spaces can hide the webview without closing its remote desktop.
+        if (holdHiddenCamera && prevSubHost === activeHostId && prevSubTarget === activeTargetId) {
+          window.addEventListener("pagehide", unsubscribe);
+          window.addEventListener("beforeunload", unsubscribe);
+          return () => {
+            window.removeEventListener("pagehide", unsubscribe);
+            window.removeEventListener("beforeunload", unsubscribe);
+          };
+        }
+        unsubscribe();
       }
       return;
     }
@@ -12878,8 +12956,9 @@ export default function App() {
     const getRenderer = (): CrispFrameRenderer | null => {
       const canvas = canvasRef.current;
       if (!canvas) return null;
+      const directVideo = canvasForce2dRef.current || directRetinaVideoRef.current;
       if (renderer && !renderer.isBoundTo(canvas)) {
-        const next = new CrispFrameRenderer(canvas, canvasForce2dRef.current);
+        const next = new CrispFrameRenderer(canvas, directVideo);
         renderer.transferStateTo(next, true);
         renderer.dispose();
         renderer = next;
@@ -12887,7 +12966,7 @@ export default function App() {
         wsLaggingSinceMsRef.current = 0;
         void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
       } else if (!renderer) {
-        renderer = new CrispFrameRenderer(canvas, canvasForce2dRef.current);
+        renderer = new CrispFrameRenderer(canvas, directVideo);
       }
       if (renderer.needsCanvasRemount()) {
         const nowRemount = performance.now();
@@ -15164,6 +15243,7 @@ export default function App() {
     };
   }, [
     streamShouldRun,
+    holdHiddenCamera,
     activeHostId,
     activeHostConnected,
     hasActiveTarget,
@@ -15231,6 +15311,7 @@ export default function App() {
     activeSection,
     miniPipOpen,
     cssRotated90,
+    stageCanvasKey,
     activeHostId,
     activeTargetId,
   ]);
@@ -17866,6 +17947,7 @@ export default function App() {
     targetStreamFps: number | null;
     userStreamFps: number | null;
     dataSaver: boolean;
+    preferYuv444: boolean;
     forceNative1To1Stream: boolean;
     viewerShort: number;
     viewerLong: number;
@@ -17884,6 +17966,7 @@ export default function App() {
       targetStreamFps,
       userStreamFps,
       dataSaver,
+      preferYuv444,
       forceNative1To1Stream,
       viewerShort: viewerPhysScreen.shortPx,
       viewerLong: viewerPhysScreen.longPx,
@@ -17909,16 +17992,19 @@ export default function App() {
       sameConnectedHost && prevTrigger.activeHostTransport !== nextTrigger.activeHostTransport;
     const dataSaverChanged =
       sameConnectedHost && prevTrigger.dataSaver !== nextTrigger.dataSaver;
+    const chromaChanged =
+      sameConnectedHost && prevTrigger.preferYuv444 !== nextTrigger.preferYuv444;
     const autoQualityActive = qualityPreset === "auto" && customBitrateMbps == null;
     if (
       !autoQualityActive &&
       !(transportChanged && userStreamFps == null) &&
-      !dataSaverChanged
+      !dataSaverChanged && !chromaChanged
     ) {
       return;
     }
     const onlyMinAutoChanged =
       prevTrigger != null &&
+      !chromaChanged &&
       prevTrigger.streamShouldRun === nextTrigger.streamShouldRun &&
       prevTrigger.activeHostId === nextTrigger.activeHostId &&
       prevTrigger.activeTargetId === nextTrigger.activeTargetId &&
@@ -17966,6 +18052,7 @@ export default function App() {
     });
     const onlyViewportChanged =
       prevTrigger != null &&
+      !chromaChanged &&
       prevTrigger.streamShouldRun === nextTrigger.streamShouldRun &&
       prevTrigger.activeHostId === nextTrigger.activeHostId &&
       prevTrigger.activeTargetId === nextTrigger.activeTargetId &&
@@ -17999,7 +18086,7 @@ export default function App() {
     );
     if (
       sameConnectedHost &&
-      prevTrigger.activeTargetId !== nextTrigger.activeTargetId &&
+      (prevTrigger.activeTargetId !== nextTrigger.activeTargetId || chromaChanged) &&
       lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
       lastAppliedStreamQualityRef.current.sig === nextQualitySig
     ) {
@@ -18064,6 +18151,7 @@ export default function App() {
     targetStreamFps,
     userStreamFps,
     dataSaver,
+    preferYuv444,
     forceNative1To1Stream,
     viewerPhysScreen.shortPx,
     viewerPhysScreen.longPx,
@@ -18595,7 +18683,7 @@ export default function App() {
         rttMs: activeHost?.rtt_ms,
       });
       const resolvedUserFps = nextFps === undefined ? userStreamFps : isDynamicFps ? null : nextFps;
-      const resolvedYuv444 = nextYuv444 !== undefined ? nextYuv444 : preferYuv444;
+      const resolvedYuv444 = !preferNativeRetina && (nextYuv444 ?? preferYuv444);
       latestQualityConfigRef.current = {
         qualityPreset: preset,
         customBitrateMbps: customMbps,
@@ -18617,7 +18705,7 @@ export default function App() {
         setTargetStreamFps(isDynamicFps ? null : nextFps);
       }
       if (nextYuv444 !== undefined) {
-        setPreferYuv444(resolvedYuv444);
+        setPreferYuv444(nextYuv444);
         if (!resolvedYuv444) {
           setLiveYuv444(false);
         }
@@ -18632,7 +18720,9 @@ export default function App() {
         qualityPreset: preset,
         customBitrateMbps: customMbps,
         userStreamFps: resolvedUserFps,
-        preferYuv444: resolvedYuv444,
+        // A temporary text-quality upgrade must not enable dual H.264 for
+        // the next session, a different computer, or a larger desktop.
+        preferYuv444: nextYuv444 ?? userPrefersYuv444,
         dataSaver: resolvedDataSaver,
       });
       if (!activeHost || !activeTarget) return;
@@ -18697,6 +18787,8 @@ export default function App() {
       activeTarget,
       activeTargetRefresh,
       userStreamFps,
+      userPrefersYuv444,
+      preferNativeRetina,
       preferYuv444,
       dataSaver,
       showToast,
@@ -18705,8 +18797,17 @@ export default function App() {
   );
 
   const handleTogglePreferYuv444 = useCallback(() => {
+    if (activeHostId) {
+      setRetinaTextOverrides((prev) => ({ ...prev, [textPrefKey]: !preferYuv444 }));
+      try {
+        if (preferYuv444) localStorage.setItem(textPrefKey, "1");
+        else localStorage.removeItem(textPrefKey);
+      } catch {
+        // Retain the in-memory override in a storage-restricted window.
+      }
+    }
     handleApplyStreamQuality(qualityPreset, customBitrateMbps, undefined, !preferYuv444);
-  }, [handleApplyStreamQuality, qualityPreset, customBitrateMbps, preferYuv444]);
+  }, [activeHostId, textPrefKey, handleApplyStreamQuality, qualityPreset, customBitrateMbps, preferYuv444]);
 
   const applyHybridGfxSetting = useCallback(
     (nextEnabled: boolean) => {
@@ -22939,6 +23040,7 @@ export default function App() {
             </Button>
           </div>
         )}
+      <CameraDesktopContext.Provider value={setCameraDesktop}>
       <RemoteStageView
       t={t}
       isMobile={isStageMobile}
@@ -23013,7 +23115,8 @@ export default function App() {
       quickTextInput={quickTextInput}
       setQuickTextInput={setQuickTextInput}
       canvasRef={canvasRef}
-      canvasKey={canvasRemountKey}
+      canvasKey={stageCanvasKey}
+      onCanvasRecordingChange={handleStageRecording}
       stageBoxRef={stageBoxRef}
       stageWrapRef={stageWrapRef}
       stageTransformDomRef={stageTransformDomRef}
@@ -23129,6 +23232,7 @@ export default function App() {
         }
       }}
       qualityPreset={qualityPreset}
+      hwDecodeMaxHeightCapPx={activeHostId ? hwDecodeMaxHeightCapRef.current[activeHostId] : null}
       onChangeQualityPreset={(preset) => handleApplyStreamQuality(preset, null)}
       targetFps={targetStreamFps}
       fpsAuto={userStreamFps == null}
@@ -24027,6 +24131,7 @@ export default function App() {
         void syncLocalClipboardBeforePaste(activeHost, activeTarget, pasteMods, true);
       }}
     />
+      </CameraDesktopContext.Provider>
       {pendingFileClipGuide &&
         !clipboardFileSyncEnabled &&
         !pendingRemoteClipboardBanner &&

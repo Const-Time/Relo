@@ -1281,6 +1281,25 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn set_host_cursor_hidden(&self, _target_id: &str, _hidden: bool) -> Result<(), String> {
         Err("HIDE_CURSOR_UNSUPPORTED".into())
     }
+    /// Request a camera only after desktop authorization and a matching subscription.
+    fn camera_control(
+        &self,
+        _session_id: &str,
+        _target_id: &str,
+        _control: crate::camera::Control,
+    ) -> Result<Option<crate::camera::Watch>, String> {
+        Err("camera_unsupported".into())
+    }
+    fn camera_frame(
+        &self,
+        _session_id: &str,
+        _target_id: &str,
+        _frame: crate::camera::Frame<'_>,
+    ) -> crate::camera::Feedback {
+        crate::camera::Feedback::Stopped
+    }
+    fn stop_camera(&self, _session_id: &str) {}
+
     /// Reports host virtual microphone capabilities `(supported, codecs, sample_rates)` (`docs/29`).
     fn mic_uplink_capabilities(&self) -> (bool, Vec<String>, Vec<u32>) {
         (false, Vec::new(), Vec::new())
@@ -6950,7 +6969,7 @@ impl SharedStreamHub {
                                 .unwrap_or_else(|| duration_to_tenths_ms(t_cap.elapsed()));
                             let out_codec = single.wire_codec();
                             let (step_ew, step_eh) =
-                                crate::h264_vt::compute_scaled_even_dims(gw, gh, eff_max_h);
+                                crate::h264_vt::compute_stream_even_dims(gw, gh, eff_max_h, out_codec);
                             let step_bps = scale_auto_bps_for_codec(
                                 target_bps,
                                 out_codec,
@@ -7183,7 +7202,7 @@ impl SharedStreamHub {
                     let capture_tenths_ms = b_clone
                         .last_capture_tenths_ms(&tid_clone)
                         .unwrap_or_else(|| duration_to_tenths_ms(t_cap.elapsed()));
-                    let (ew, eh) = crate::h264_vt::compute_scaled_even_dims(w, h, eff_max_h);
+                    let (ew, eh) = crate::h264_vt::compute_stream_even_dims(w, h, eff_max_h, desired_codec);
                     let init_bps = scale_auto_bps_for_codec(
                         target_bps,
                         desired_codec,
@@ -7275,7 +7294,7 @@ impl SharedStreamHub {
                         eff_max_h
                     };
                     let (step_ew, step_eh) =
-                        crate::h264_vt::compute_scaled_even_dims(w, h, step_max_h);
+                        crate::h264_vt::compute_stream_even_dims(w, h, step_max_h, out_codec);
                     let step_bps = scale_auto_bps_for_codec(
                         raw_step_bps,
                         out_codec,
@@ -7305,6 +7324,10 @@ impl SharedStreamHub {
                             dual.encode_rgba_scaled(&rgba, w, h, step_max_h, eff_force_kf)
                         }
                     };
+                    // A resize can recreate the encoder and fall back from
+                    // HEVC to AVC during this very call. Label the first IDR
+                    // and any delayed output with the actual resulting codec.
+                    let out_codec = enc.wire_codec();
                     match enc_res {
                         Ok((annex_b, is_key, out_w, out_h)) if !annex_b.is_empty() => {
                             let enc_dur = t_enc.elapsed();
@@ -10837,7 +10860,33 @@ async fn serve_krp_ws_stream(
                             }
                         } else if bin.first() == Some(&kuku_proto::OP_EXT_ENVELOPE) {
                             if let Ok(ext_pkt) = kuku_proto::KrpBinaryExtPacket::decode(bin) {
-                                if ext_pkt.ext_id == kuku_proto::EXT_ID_UDP_STATE_SYNC_V1
+                                if ext_pkt.ext_id == crate::camera::FRAME
+                                    && frame_is_full_aead
+                                    && e2ee_transcript_id.is_some()
+                                    && ext_pkt.flags == 0
+                                    && bin.len()
+                                        == kuku_proto::EXT_ENVELOPE_HEADER_LEN
+                                            + ext_pkt.payload.len()
+                                    && let Some(frame) =
+                                        crate::camera::Frame::decode(&ext_pkt.payload)
+                                {
+                                    let status = if let Some(tid) = subscribed_target.as_deref()
+                                        && backend
+                                            .check_controller_scope(
+                                                authenticated_ctrl_pubkey.as_deref(),
+                                                "desktop_control",
+                                            )
+                                            .is_ok()
+                                    {
+                                        backend.camera_frame(&session_id, tid, frame)
+                                    } else {
+                                        backend.stop_camera(&session_id);
+                                        crate::camera::Feedback::Stopped
+                                    };
+                                    if let Ok(ack) = frame.feedback(status) {
+                                        let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack));
+                                    }
+                                } else if ext_pkt.ext_id == kuku_proto::EXT_ID_UDP_STATE_SYNC_V1
                                     && authenticated
                                     && frame_is_full_aead
                                     && let Ok(sync) = kuku_proto::UdpStateSyncFrame::decode_payload(
@@ -15366,7 +15415,9 @@ impl DesktopUnlock {
 
 fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
     match req {
-        KrpRpcRequest::KrpExtension { schema, .. } if schema == DESKTOP_UNLOCK_SCHEMA => {
+        KrpRpcRequest::KrpExtension { schema, .. }
+            if schema == DESKTOP_UNLOCK_SCHEMA || schema == crate::camera::SCHEMA =>
+        {
             Some("desktop_control")
         }
         KrpRpcRequest::Hello { .. }
@@ -17378,6 +17429,9 @@ async fn handle_rpc_text(
                     qos.set_fps_cap(*target_stream_fps);
                     *frame_interval =
                         Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500));
+                    if subscribed_target.as_ref() != Some(&target_id) {
+                        backend.stop_camera(session_id);
+                    }
                     *subscribed_target = Some(target_id.clone());
                     *active_input_target = Some(target_id.clone());
                     if *auto_clipboard_enabled && backend.supports_passive_clipboard_poll() {
@@ -17608,6 +17662,7 @@ async fn handle_rpc_text(
             }
         }
         KrpRpcRequest::UnsubscribeStream => {
+            backend.stop_camera(session_id);
             *subscribed_target = None;
             stream_hub.remove_subscriber_key(session_id);
             if extra_stream_slots.is_empty() {
@@ -17620,6 +17675,7 @@ async fn handle_rpc_text(
         }
         KrpRpcRequest::UnsubscribeStreamSlot { stream_slot } => {
             if stream_slot == 0 {
+                backend.stop_camera(session_id);
                 *subscribed_target = None;
                 stream_hub.remove_subscriber_key(session_id);
             } else {
@@ -17690,6 +17746,7 @@ async fn handle_rpc_text(
             let eff_fps = effective_policy.effective_fps(120, policy_is_lan);
             *frame_interval =
                 Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500));
+            backend.stop_camera(session_id);
             *subscribed_target = Some(target_id.clone());
             *last_sent_seq = 0;
             let b = Arc::clone(backend);
@@ -18985,6 +19042,10 @@ async fn handle_rpc_text(
             hybrid_gfx: _,
             max_patch_kbps: _,
         } => {
+            // A resize can release dual AVC and request HEVC in the same
+            // message. Base the codec hint on the incoming chroma settings.
+            qos.set_want_yuv444(yuv444);
+            qos.set_data_saver(data_saver);
             if let Some(pref) = preferred_codec {
                 stream_hub.set_subscriber_codec_pref(session_id, &target_id, None, None, Some(pref));
                 let eff_yuv444 = compute_effective_yuv444(
@@ -19006,8 +19067,6 @@ async fn handle_rpc_text(
                 backend.set_preferred_stream_hevc(&target_id, eff_want_hevc);
             }
             qos.set_dynamic_fps(dynamic_fps);
-            qos.set_want_yuv444(yuv444);
-            qos.set_data_saver(data_saver);
             cadence.set_data_saver(qos.is_data_saver());
             cadence.set_fixed_fps(qos.dynamic_fps() == Some(false));
             let policy_is_lan = matches!(
@@ -20814,6 +20873,96 @@ async fn handle_rpc_text(
                         message: e.to_string(),
                     }],
                 }
+            }
+        }
+        KrpRpcRequest::KrpExtension {
+            schema,
+            must_understand: true,
+            target_id: Some(target_id),
+            payload,
+        } if schema == crate::camera::SCHEMA => {
+            let control = serde_json::from_value::<crate::camera::Control>(payload.into_value())
+                .ok()
+                .filter(|c| {
+                    c.valid() && (c.height == 0 || subscribed_target.as_deref() == Some(&target_id))
+                });
+            if let Some(control) =
+                control.filter(|_| frame_is_full_aead && e2ee_transcript_id.is_some())
+            {
+                let host = Arc::clone(backend);
+                let sid = session_id.to_owned();
+                let result = tokio::task::spawn_blocking(move || {
+                    host.camera_control(&sid, &target_id, control)
+                })
+                .await;
+                match result {
+                    Ok(Ok(watch)) => {
+                        if let Some(mut rx) = watch {
+                            // Notifications are tied to this encrypted control connection.
+                            // Neither the watch nor its timer keeps the writer alive.
+                            let tx = ctrl_tx.downgrade();
+                            let host = Arc::downgrade(backend);
+                            let peer = authenticated_ctrl_pubkey.clone();
+                            let sid = session_id.to_owned();
+                            let arm = control.stream;
+                            tokio::spawn(async move {
+                                use crate::camera::{Demand, HEARTBEAT};
+                                loop {
+                                    let next = if rx.has_changed().is_err() {
+                                        Demand::Closed
+                                    } else if let Some(host) = host.upgrade() {
+                                        // A grant can be revoked during standby. Do not
+                                        // wake a camera just to reject its first frame.
+                                        if host
+                                            .check_controller_scope(
+                                                peer.as_deref(),
+                                                "desktop_control",
+                                            )
+                                            .is_ok()
+                                        {
+                                            *rx.borrow_and_update()
+                                        } else {
+                                            host.stop_camera(&sid);
+                                            Demand::Closed
+                                        }
+                                    } else {
+                                        Demand::Closed
+                                    };
+                                    let Some(packet) = next.packet(arm) else {
+                                        break;
+                                    };
+                                    if tx.upgrade().is_none_or(|tx| {
+                                        tx.send(ServerCtrlOutbound::Binary(packet)).is_err()
+                                    }) || next == Demand::Closed
+                                    {
+                                        break;
+                                    }
+                                    tokio::select! {
+                                        _ = rx.changed() => {}
+                                        _ = tokio::time::sleep(HEARTBEAT) => {}
+                                    }
+                                }
+                            });
+                        }
+                        vec![KrpRpcMessage::ActionOk {
+                            action: schema,
+                            detail: control.stream.to_string(),
+                        }]
+                    }
+                    Ok(Err(reason)) => vec![KrpRpcMessage::Error {
+                        code: "camera".into(),
+                        message: reason,
+                    }],
+                    Err(_) => vec![KrpRpcMessage::Error {
+                        code: "camera".into(),
+                        message: "camera_failed".into(),
+                    }],
+                }
+            } else {
+                vec![KrpRpcMessage::Error {
+                    code: "camera".into(),
+                    message: "camera_requires_encrypted_desktop".into(),
+                }]
             }
         }
         KrpRpcRequest::KrpExtension {
@@ -24929,10 +25078,15 @@ impl VideoQosController {
                     self.is_lan_link,
                     true,
                 );
-                let (cw, ch) = crate::h264_vt::compute_scaled_even_dims(
+                let (cw, ch) = crate::h264_vt::compute_stream_even_dims(
                     self.source_width.max(1280),
                     self.source_height.max(720),
                     active_res_cap,
+                    if self.hevc_active && !self.want_yuv444 {
+                        VideoFrameCodec::HevcAnnexB
+                    } else {
+                        VideoFrameCodec::H264AnnexB
+                    },
                 );
                 let coded_px = (f64::from(cw) * f64::from(ch)).max(921_600.0);
                 let target_motion_bpp = if self.want_yuv444 {
@@ -25903,10 +26057,11 @@ impl VideoQosController {
         let mut out = if eff_hevc {
             let active_res_cap =
                 self.target_max_height_for_link(0, false, is_relay, is_lan, true);
-            let (cw, ch) = crate::h264_vt::compute_scaled_even_dims(
+            let (cw, ch) = crate::h264_vt::compute_stream_even_dims(
                 self.source_width.max(1280),
                 self.source_height.max(720),
                 active_res_cap,
+                VideoFrameCodec::HevcAnnexB,
             );
             let coded_px = u64::from(cw) * u64::from(ch);
             if apply_perceptual_cap {

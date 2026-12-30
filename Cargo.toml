@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crate",
+    "windows-camera",
     "web-wasm",
     "agent-cli",
     "cli",
@@ -58,6 +59,11 @@ tauri-build = { version = "2.0", features = [] }
 lto = "thin"
 codegen-units = 16
 strip = "symbols"
+
+# rustc loads procedural macros as dynamic libraries. Stripping these build
+# tools can leave a misaligned Mach-O LINKEDIT string pool on macOS.
+[profile.release.build-override]
+strip = "none"
 
 [profile.release.package.kuku-gfx]
 codegen-units = 1

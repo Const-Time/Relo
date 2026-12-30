@@ -80,20 +80,46 @@ impl NetworkEnvManager {
             return Arc::clone(&entry.snapshot);
         }
 
+        self.refresh_snapshot(false, collect_os_network_snapshot)
+    }
+
+    /// PF_ROUTE can report transient changes which have already vanished by
+    /// the time a batch settles. Sample immediately, but leave live transports
+    /// alone when their actual network is unchanged.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) fn refresh_after_apple_route_hint(&self) {
+        crate::discovery::clear_legacy_discovery_caches_internal();
+        self.refresh_snapshot(true, collect_os_network_snapshot);
+    }
+
+    fn refresh_snapshot(
+        &self,
+        route_hint: bool,
+        collect: impl FnOnce(u64) -> NetworkSnapshot,
+    ) -> Arc<NetworkSnapshot> {
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref entry) = *guard
+        if !route_hint
+            && let Some(ref entry) = *guard
             && !entry.dirty
             && entry.captured_at.elapsed() < SNAPSHOT_REFRESH_TTL
         {
             return Arc::clone(&entry.snapshot);
         }
 
-        let prev_fp = guard.as_ref().map(|e| e.snapshot.fingerprint);
         let cur_epoch = self.epoch_counter.load(Ordering::Acquire);
-        let mut fresh = collect_os_network_snapshot(cur_epoch);
-        if let Some(pfp) = prev_fp
-            && pfp != fresh.fingerprint
-        {
+        let mut fresh = collect(cur_epoch);
+        // The compact fingerprint omits interface indices, gateways and MTU.
+        // Compare those as well on Apple, including when a TTL refresh wins
+        // the race with the watcher. An explicit reset already woke listeners.
+        let changed = guard.as_ref().is_some_and(|entry| {
+            let previous = &*entry.snapshot;
+            if route_hint || cfg!(any(target_os = "macos", target_os = "ios")) {
+                previous.epoch == cur_epoch && previous != &fresh
+            } else {
+                previous.fingerprint != fresh.fingerprint
+            }
+        });
+        if changed {
             let next_epoch = self.epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
             fresh.epoch = next_epoch;
             let _ = self.epoch_tx.send_replace(next_epoch);
@@ -107,8 +133,8 @@ impl NetworkEnvManager {
         arc
     }
 
-    /// Marks the snapshot dirty on an OS routing event (`PF_ROUTE`, `ConnectivityManager`, or
-    /// explicit user network reset), advancing `epoch` immediately and waking all subscribers.
+    /// Explicit network resets and ConnectivityManager signals advance the
+    /// epoch immediately and wake all subscribers.
     pub fn notify_os_route_changed(&self, _reason: &str) -> u64 {
         let next_epoch = self.epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut guard) = self.state.write()
@@ -158,6 +184,63 @@ impl Drop for MockSnapshotGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_route_hints_revalidate_even_within_ttl_but_only_wake_for_a_real_change() {
+        let (epoch_tx, mut rx) = watch::channel(1u64);
+        let mgr = NetworkEnvManager {
+            epoch_counter: AtomicU64::new(1),
+            state: RwLock::new(None),
+            epoch_tx,
+            mock_override: RwLock::new(None),
+        };
+        let sample = |epoch| NetworkSnapshot {
+            epoch,
+            fingerprint: 42,
+            routes: vec![super::super::topology::TopologyRoute {
+                dst_network: "0.0.0.0".parse().unwrap(),
+                prefix_len: 0,
+                if_index: Some(4),
+                if_name: "en0".to_string(),
+                gateway: Some("192.0.2.1".parse().unwrap()),
+                metric: 0,
+                is_default_hijack: false,
+            }],
+            ..NetworkSnapshot::default()
+        };
+        let first = mgr.refresh_snapshot(false, sample);
+        assert_eq!(first.epoch, 1);
+        assert!(Arc::ptr_eq(
+            &first,
+            &mgr.refresh_snapshot(false, |_| panic!("expected cache hit"))
+        ));
+        for _ in 0..16 {
+            assert_eq!(mgr.refresh_snapshot(true, sample).epoch, 1);
+        }
+        assert!(!rx.has_changed().unwrap());
+
+        // Same addresses and compact fingerprint, different gateway.
+        let new_gateway = |epoch| {
+            let mut next = sample(epoch);
+            next.routes[0].gateway = Some("192.0.2.254".parse().unwrap());
+            next
+        };
+        assert_eq!(mgr.refresh_snapshot(true, new_gateway).epoch, 2);
+        assert_eq!(*rx.borrow_and_update(), 2);
+        assert_eq!(mgr.refresh_snapshot(true, new_gateway).epoch, 2);
+        assert!(!rx.has_changed().unwrap());
+
+        let disconnected = |epoch| NetworkSnapshot {
+            epoch,
+            ..NetworkSnapshot::default()
+        };
+        assert_eq!(mgr.refresh_snapshot(true, disconnected).epoch, 3);
+        assert_eq!(*rx.borrow_and_update(), 3);
+        assert_eq!(mgr.refresh_snapshot(true, disconnected).epoch, 3);
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(mgr.refresh_snapshot(true, sample).epoch, 4);
+        assert_eq!(*rx.borrow_and_update(), 4);
+    }
 
     #[test]
     fn env_manager_advances_epoch_and_notifies_subscribers() {

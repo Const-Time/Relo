@@ -1747,7 +1747,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [linuxClosePortalBusy, setLinuxClosePortalBusy] = useState(false);
   const [vddStatus, setVddStatus] = useState<VirtualDisplayHostStatus | null>(null);
   const [vddBusy, setVddBusy] = useState(false);
-  const [vddMsg, setVddMsg] = useState<string | null>(null);
+  const [vddMsg, setVddMsg] = useState<{ text: string; detail?: string } | null>(null);
+  const vddRequest = useRef(0);
   const [vddPresetKey, setVddPresetKey] = useState<"1080p" | "1440p" | "2160p">("1080p");
   const [vddHiDpi, setVddHiDpi] = useState(false);
   const [keepAwakeStatus, setKeepAwakeStatus] = useState<KeepAwakeStatus | null>(null);
@@ -1764,6 +1765,64 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     !isNativeMobilePlatform &&
     (desktopPermissions?.platform === "linux" || flavorInfo?.os_platform === "linux");
   const isIosMobile = isNativeMobilePlatform && (flavorInfo?.os_platform === "ios" || isIosClient());
+
+  const vddConsoleRequired = vddStatus?.status_code === "rdp_session";
+  const vddControls = isWinDesktop && !vddConsoleRequired && vddStatus?.virtual_display_count === 1
+    ? vddStatus.windows_virtual_controls
+    : undefined;
+  const vddStatusLabel = (st: VirtualDisplayHostStatus) => {
+    switch (st.status_code) {
+      case "ready": return t("kuku.headlessVddStatusReady");
+      case "os_too_old": return t("kuku.headlessVddStatusOsTooOld");
+      case "driver_disabled": return t("kuku.headlessVddStatusDisabled");
+      case "driver_no_output": return t("kuku.headlessVddStatusNoOutput");
+      case "driver_no_modes": return t("kuku.headlessVddStatusNoModes");
+      case "rdp_session": return t("kuku.headlessVddStatusRdp");
+      case "driver_problem": return t("kuku.headlessVddStatusProblem", {
+        code: st.windows_device_problem ?? "?"
+      });
+      default: return t("kuku.headlessVddStatusMissing");
+    }
+  };
+
+  const runVddAction = async (
+    request: () => Promise<VirtualDisplayHostStatus>,
+    action: "refresh" | "pref" | "install" | "activate" | "deactivate" | "switch" | "adjust",
+    requestedResolution = ""
+  ) => {
+    const id = ++vddRequest.current;
+    setVddBusy(true);
+    setVddMsg(null);
+    try {
+      const st = await request();
+      if (id !== vddRequest.current) return;
+      setVddStatus(st);
+      if (action === "switch") {
+        setVddMsg({ text: t("kuku.headlessVddSwitched", { version: st.driver_name }) });
+      } else if (action === "install" && st.status_code === "ready") {
+        setVddMsg({ text: t("kuku.headlessVddDriverReadyToast") });
+      } else if (action === "activate" && st.virtual_display_count > 0) {
+        const res = st.windows_virtual_resolution?.join("×") || requestedResolution;
+        setVddMsg({ text: t("kuku.headlessVddActivatedToast", { res }) });
+      } else if (action === "deactivate" && st.virtual_display_count === 0) {
+        setVddMsg({ text: t("kuku.headlessVddRemovedToast") });
+      } else if (action === "activate" || (action === "install" && st.status_code !== "driver_disabled")) {
+        setVddMsg({ text: vddStatusLabel(st), detail: st.detail });
+      }
+      if (action !== "refresh") onRefreshAgentStatus();
+    } catch (err) {
+      if (id !== vddRequest.current) return;
+      setVddMsg({ text: localizeRemoteError(err, t), detail: String(err) });
+      // Setup can succeed even when attachment fails. Refresh the badge and
+      // counts without discarding the original activation error.
+      if (action !== "refresh") {
+        const latest = await remoteApi.getVirtualDisplayHostStatus().catch(() => null);
+        if (latest && id === vddRequest.current) setVddStatus(latest);
+      }
+    } finally {
+      if (id === vddRequest.current) setVddBusy(false);
+    }
+  };
 
   const [winEncoderPref, setWinEncoderPref] = useState<HostVideoEncoderPreference>({
     backend: "auto",
@@ -1957,10 +2016,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         .then((st) => setLinuxPrelogin(st))
         .catch(() => {});
     }
-    if ((isWinDesktop || isMacDesktop) && (activeMenu === "display" || !vddStatus)) {
+    if ((isWinDesktop || isMacDesktop) && (activeMenu === "display" || !vddStatus) && !vddBusy) {
+      const id = ++vddRequest.current;
       void remoteApi
         .getVirtualDisplayHostStatus()
-        .then((st) => setVddStatus(st))
+        .then((st) => { if (id === vddRequest.current) setVddStatus(st); })
         .catch(() => {});
     }
   }, [activeMenu, isNativeMobilePlatform, isMacDesktop, isWinDesktop, isLinuxDesktop, Boolean(agentHostStatus), refreshHostTotpStatus]);
@@ -2376,6 +2436,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     (isWinDesktop || isMacDesktop) &&
     Boolean(agentHostStatus?.supported) &&
     (vddStatus === null || Boolean(vddStatus.supported));
+  const cameraUplinkSupported = Boolean(
+    isWinDesktop && agentHostStatus?.camera_uplink_supported && props.onUpdateTerminalAndMcpOptions
+  );
   const outlineFlags = useMemo<SettingsOutlineFlags>(
     () => ({
       isNativeMobilePlatform,
@@ -2387,6 +2450,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         props.onUpdateTerminalAndMcpOptions ||
           (!isNativeMobilePlatform && props.onUpdatePortMappingOptions)
       ),
+      cameraUplinkSupported,
       hasMcpGateway: Boolean(mcpGateway),
       mcpGatewayRunning: Boolean(mcpGateway?.running),
       remotePowerActive:
@@ -2415,6 +2479,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       agentHostStatus?.supported,
       agentHostStatus?.listening,
       agentHostStatus?.wol_enabled,
+      cameraUplinkSupported,
       agentHostStatus?.host_totp_enabled,
       agentHostStatus?.agent_only_mode_enabled,
       props.onUpdateTerminalAndMcpOptions,
@@ -8495,6 +8560,27 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               />
                             </label>
 
+                            {cameraUplinkSupported && (
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("cameraUplink.allow")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t(agentHostStatus.camera_uplink_active ? "cameraUplink.receiving" : "cameraUplink.allowDesc")}
+                                  </div>
+                                </div>
+                                <Switch
+                                  checked={Boolean(agentHostStatus.allow_camera_uplink)}
+                                  onCheckedChange={(checked) => {
+                                    void remoteApi.setHostAllowCameraUplink(checked)
+                                      .then(() => onRefreshAgentStatus())
+                                      .catch(err => onShowToast?.(localizeRemoteError(err, t)));
+                                  }}
+                                />
+                              </label>
+                            )}
+
                             {!isNativeMobilePlatform && (
                               <label style={desktopToggleTileStyle}>
                                 <div style={{ minWidth: 0 }}>
@@ -11287,13 +11373,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     className={`kr-status-pill ${vddStatus.status_code === "ready" ? "online" : ""}`}
                                     style={{ fontSize: 10.5 }}
                                   >
-                                    {vddStatus.status_code === "ready"
-                                      ? t("kuku.headlessVddStatusReady")
-                                      : vddStatus.status_code === "os_too_old"
-                                      ? t("kuku.headlessVddStatusOsTooOld")
-                                      : vddStatus.status_code === "driver_disabled"
-                                      ? t("kuku.headlessVddStatusDisabled")
-                                      : t("kuku.headlessVddStatusMissing")}
+                                    {vddStatusLabel(vddStatus)}
                                   </span>
                                 </div>
                                 <div
@@ -11303,7 +11383,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     lineHeight: 1.5,
                                   }}
                                 >
-                                  {t("kuku.headlessVddDesc")}
+                                  {vddConsoleRequired ? t("stage.errVirtualDisplayConsole") : t("kuku.headlessVddDesc")}
                                 </div>
                                 <div
                                   style={{
@@ -11322,6 +11402,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     gpu: vddStatus.preferred_gpu || "default",
                                   })}
                                   {vddStatus.driver_name ? ` · ${vddStatus.driver_name}` : ""}
+                                  {vddStatus.windows_virtual_resolution ? ` · ${vddStatus.windows_virtual_resolution.join("×")}` : ""}
+                                  {vddControls?.scale_percent ? ` · ${vddControls.scale_percent}%` : ""}
                                   {vddStatus.basic_display_only
                                     ? ` · ${t("kuku.headlessVddBasicDisplayWarn")}`
                                     : ""}
@@ -11338,23 +11420,60 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   <Switch
                                     disabled={vddBusy}
                                     checked={vddStatus.headless_auto_enabled}
-                                    onCheckedChange={(checked) => {
-                                      const next = checked;
-                                      setVddBusy(true);
-                                      setVddMsg(null);
-                                      void remoteApi
-                                        .setHeadlessVirtualDisplayPref(next)
-                                        .then((st) => {
-                                          setVddStatus(st);
-                                          onRefreshAgentStatus();
-                                        })
-                                        .catch((err: unknown) => {
-                                          setVddMsg(String(err));
-                                        })
-                                        .finally(() => setVddBusy(false));
-                                    }}
+                                    onCheckedChange={(next) => void runVddAction(
+                                      () => remoteApi.setHeadlessVirtualDisplayPref(next), "pref"
+                                    )}
                                   />
                                 </label>
+                                {vddControls && vddStatus.windows_virtual_resolution && (
+                                  <div style={{ display: "grid", gap: 6 }}>
+                                    {vddControls.console_preserved && (
+                                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                                        {t("kuku.headlessVddConsolePreserved")}
+                                      </div>
+                                    )}
+                                    <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                                      <div style={{ display: "grid", gap: 4, flex: "1 1 176px" }}>
+                                        <span style={{ fontSize: 12 }}>{t("stage.proHostDisplayResLabel")}</span>
+                                        <KrSelect
+                                          ariaLabel={t("stage.proHostDisplayResLabel")}
+                                          disabled={vddBusy || vddControls.resolutions.length < 2}
+                                          value={vddStatus.windows_virtual_resolution.join("x")}
+                                          options={vddControls.resolutions.map(([w, h]) => {
+                                            const ratio = w * 9 === h * 16 ? "16:9" : w * 10 === h * 16 ? "16:10" : "";
+                                            return { value: `${w}x${h}`, label: `${w}×${h}${ratio ? " · " + ratio : ""}` };
+                                          })}
+                                          onChange={(value) => {
+                                            const [width, height] = value.split("x").map(Number);
+                                            void runVddAction(
+                                              () => remoteApi.setLocalVirtualDisplayActive(true, { adjustExisting: true, width, height }),
+                                              "adjust"
+                                            );
+                                          }}
+                                        />
+                                      </div>
+                                      <div style={{ display: "grid", gap: 4, flex: "1 1 118px" }}>
+                                        <span style={{ fontSize: 12 }}>{t("stage.systemScaleSectionTitle")}</span>
+                                        <KrSelect
+                                          ariaLabel={t("stage.systemScaleSectionTitle")}
+                                          disabled={vddBusy || vddControls.scale_options.length < 2}
+                                          value={String(vddControls.scale_percent ?? "")}
+                                          placeholder={t("stage.hiDpiUnsupportedBadge")}
+                                          options={vddControls.scale_options.map((pct) => ({ value: String(pct), label: `${pct}%` }))}
+                                          onChange={(value) => void runVddAction(
+                                            () => remoteApi.setLocalVirtualDisplayActive(true, { adjustExisting: true, scalePercent: Number(value) }),
+                                            "adjust"
+                                          )}
+                                        />
+                                      </div>
+                                    </div>
+                                    {vddControls.scale_options.length < 2 && (
+                                      <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                                        {t("kuku.headlessVddScaleLocked")}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
                                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                                   {vddStatus.virtual_display_count === 0 &&
                                     ([
@@ -11386,70 +11505,54 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   )}
                                 </div>
                                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                                  {isWinDesktop && vddStatus.status_code !== "ready" && (
+                                  {isWinDesktop && vddStatus.status_code !== "ready" && !vddConsoleRequired && (
                                     <Button
                                       type="button"
                                       size="sm"
                                       disabled={vddBusy || !vddStatus.os_compatible}
-                                      onClick={() => {
-                                        setVddBusy(true);
-                                        setVddMsg(null);
-                                        void remoteApi
-                                          .prepareLocalVirtualDisplayDriver(false)
-                                          .then((st) => {
-                                            setVddStatus(st);
-                                            setVddMsg(t("kuku.headlessVddDriverReadyToast"));
-                                            onRefreshAgentStatus();
-                                          })
-                                          .catch((err: unknown) => {
-                                            setVddMsg(String(err));
-                                          })
-                                          .finally(() => setVddBusy(false));
-                                      }}
+                                      onClick={() => void runVddAction(
+                                        () => remoteApi.prepareLocalVirtualDisplayDriver(false), "install"
+                                      )}
                                     >
                                       {t("kuku.headlessVddInstallDriverBtn")}
+                                    </Button>
+                                  )}
+                                  {isWinDesktop && !vddConsoleRequired && vddStatus.windows_driver_alternative && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={vddBusy || !vddStatus.os_compatible}
+                                      onClick={() => {
+                                        const version = vddStatus.windows_driver_alternative;
+                                        if (!version || !window.confirm(t("kuku.headlessVddSwitchConfirm", { version }))) return;
+                                        void runVddAction(
+                                          () => remoteApi.prepareLocalVirtualDisplayDriver(false, version), "switch"
+                                        );
+                                      }}
+                                    >
+                                      {vddStatus.windows_driver_alternative === "24.12.24"
+                                        ? t("kuku.headlessVddSwitchLegacy")
+                                        : t("kuku.headlessVddSwitchDefault")}
+                                      {" "}{vddStatus.windows_driver_alternative}
                                     </Button>
                                   )}
                                   <Button
                                     type="button"
                                     variant={vddStatus.virtual_display_count > 0 ? "outline" : "default"} size="sm"
-                                    disabled={vddBusy || !vddStatus.os_compatible}
+                                    disabled={vddBusy || !vddStatus.os_compatible || vddConsoleRequired}
                                     onClick={() => {
-                                      const wantActive = vddStatus.virtual_display_count === 0;
-                                      const presetDims =
-                                        vddPresetKey === "2160p"
-                                          ? { width: 3840, height: 2160, label: "4K" }
-                                          : vddPresetKey === "1440p"
-                                          ? { width: 2560, height: 1440, label: "2K" }
-                                          : { width: 1920, height: 1080, label: "1080p" };
-                                      setVddBusy(true);
-                                      setVddMsg(null);
-                                      void remoteApi
-                                        .setLocalVirtualDisplayActive(
-                                          wantActive,
-                                          wantActive
-                                            ? {
-                                                width: presetDims.width,
-                                                height: presetDims.height,
-                                                hiDpi: isMacDesktop ? vddHiDpi : false,
-                                              }
-                                            : undefined
-                                        )
-                                        .then((st) => {
-                                          setVddStatus(st);
-                                          setVddMsg(
-                                            wantActive
-                                              ? t("kuku.headlessVddActivatedToast", {
-                                                  res: `${presetDims.width}×${presetDims.height}`,
-                                                })
-                                              : t("kuku.headlessVddRemovedToast")
-                                          );
-                                          onRefreshAgentStatus();
-                                        })
-                                        .catch((err: unknown) => {
-                                          setVddMsg(String(err));
-                                        })
-                                        .finally(() => setVddBusy(false));
+                                      const active = vddStatus.virtual_display_count === 0;
+                                      const [width, height] = vddPresetKey === "2160p"
+                                        ? [3840, 2160] : vddPresetKey === "1440p" ? [2560, 1440] : [1920, 1080];
+                                      void runVddAction(
+                                        () => remoteApi.setLocalVirtualDisplayActive(
+                                          active,
+                                          active ? { width, height, hiDpi: isMacDesktop && vddHiDpi } : undefined
+                                        ),
+                                        active ? "activate" : "deactivate",
+                                        `${width}×${height}`
+                                      );
                                     }}
                                   >
                                     {vddStatus.virtual_display_count > 0
@@ -11467,28 +11570,28 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     type="button"
                                     variant="outline" size="sm"
                                     disabled={vddBusy}
-                                    onClick={() => {
-                                      setVddBusy(true);
-                                      setVddMsg(null);
-                                      void remoteApi
-                                        .getVirtualDisplayHostStatus()
-                                        .then((st) => setVddStatus(st))
-                                        .catch((err: unknown) => setVddMsg(String(err)))
-                                        .finally(() => setVddBusy(false));
-                                    }}
+                                    onClick={() => void runVddAction(() => remoteApi.getVirtualDisplayHostStatus(), "refresh")}
                                   >
                                     {t("kuku.headlessVddRefreshBtn")}
                                   </Button>
                                 </div>
                                 {vddMsg && (
                                   <div
+                                    role={vddMsg.detail ? "alert" : "status"}
                                     style={{
                                       fontSize: 11.5,
-                                      color: "var(--accent-primary, #6366f1)",
-                                      fontWeight: 500,
+                                      color: vddMsg.detail ? "var(--text-primary)" : "var(--accent-primary, #6366f1)",
+                                      lineHeight: 1.55,
+                                      overflowWrap: "anywhere",
                                     }}
                                   >
-                                    {vddMsg}
+                                    {vddMsg.text}
+                                    {vddMsg.detail && vddMsg.detail !== vddMsg.text && (
+                                      <details style={{ color: "var(--text-muted)" }}>
+                                        <summary style={{ cursor: "pointer" }}>{t("mobile.detailBtn")}</summary>
+                                        <code style={{ userSelect: "text", whiteSpace: "pre-wrap" }}>{vddMsg.detail}</code>
+                                      </details>
+                                    )}
                                   </div>
                                 )}
                             </div>

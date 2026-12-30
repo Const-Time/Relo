@@ -767,6 +767,15 @@ pub fn collect_os_network_snapshot(epoch: u64) -> NetworkSnapshot {
     }
 }
 
+/// XNU sends updates for cached neighbours and cloned routes via PF_ROUTE.
+/// They must not change either the live epoch or the next snapshot fingerprint.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+pub(super) fn darwin_route_is_cache_entry(flags: i32) -> bool {
+    const RTF_LLINFO_DARWIN: i32 = 0x400;
+    const RTF_WASCLONED_DARWIN: i32 = 0x20000;
+    flags & (RTF_LLINFO_DARWIN | RTF_WASCLONED_DARWIN) != 0
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) fn parse_darwin_pf_route_dump<F>(buf: &[u8], resolve_ifname: F) -> Vec<TopologyRoute>
 where
@@ -775,7 +784,6 @@ where
     const RTF_UP_DARWIN: i32 = 0x1;
     const RTF_REJECT_DARWIN: i32 = 0x8;
     const RTF_BLACKHOLE_DARWIN: i32 = 0x1000;
-    const RTF_WASCLONED_DARWIN: i32 = 0x20000;
     const RTF_IFSCOPE_DARWIN: i32 = 0x100_0000;
     const RTF_CONDEMNED_DARWIN: i32 = 0x200_0000;
     const RTF_DEAD_DARWIN: i32 = 0x2000_0000;
@@ -811,12 +819,12 @@ where
         ]);
         let bad_flags = RTF_REJECT_DARWIN
             | RTF_BLACKHOLE_DARWIN
-            | RTF_WASCLONED_DARWIN
             | RTF_CONDEMNED_DARWIN
             | RTF_DEAD_DARWIN;
 
         if (rtm_flags & RTF_UP_DARWIN) != 0
             && (rtm_flags & bad_flags) == 0
+            && !darwin_route_is_cache_entry(rtm_flags)
             && (rtm_addrs & RTA_DST_DARWIN) != 0
         {
             let mut sa_off = off + RT_MSGHDR_LEN;

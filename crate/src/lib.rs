@@ -6,6 +6,7 @@
 //! on Windows, Linux, macOS, iOS, and Android.
 
 pub mod bridge;
+pub mod camera;
 pub mod client;
 pub mod cloud;
 pub mod cloud_gate;
@@ -336,10 +337,33 @@ mod tests {
         received_navs: Arc<Mutex<Vec<NavActionCode>>>,
         installed_packages: Arc<Mutex<Vec<String>>>,
         clipboard: Arc<Mutex<String>>,
+        camera_frames: Mutex<Vec<Vec<u8>>>,
+        readers: Mutex<Option<watch::Sender<camera::Demand>>>,
         frame_rgba: Arc<Vec<u8>>,
     }
 
     impl RemoteHostBackend for FakePhoneAgentBackend {
+        fn camera_control(
+            &self,
+            _: &str,
+            _: &str,
+            control: camera::Control,
+        ) -> Result<Option<camera::Watch>, String> {
+            let mut readers = self.readers.lock().unwrap();
+            if control.height == 0 {
+                *readers = None;
+                return Ok(None);
+            }
+            let (tx, rx) = watch::channel(camera::Demand::Standby);
+            *readers = Some(tx);
+            Ok(Some(rx))
+        }
+
+        fn camera_frame(&self, _: &str, _: &str, frame: camera::Frame<'_>) -> camera::Feedback {
+            self.camera_frames.lock().unwrap().push(frame.data.to_vec());
+            camera::Feedback::Accepted
+        }
+
         fn host_identity(&self) -> (String, String, String) {
             (
                 "phone-pixel-9".into(),
@@ -578,6 +602,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn encrypted_camera_uplink_requires_subscription_and_acks_frames() {
+        let backend = Arc::new(FakePhoneAgentBackend {
+            staging: std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+            received_touches: Default::default(),
+            received_navs: Default::default(),
+            installed_packages: Default::default(),
+            clipboard: Default::default(),
+            frame_rgba: Arc::new(vec![0; 32]),
+            camera_frames: Mutex::default(),
+            readers: Mutex::default(),
+        });
+        let (shutdown, rx) = watch::channel(false);
+        let port = spawn_krp_host_server("127.0.0.1:0", backend.clone(), rx).unwrap();
+        let client = KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Mac",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let start = camera::Control {
+            stream: u64::MAX - 1,
+            height: 720,
+        };
+        assert!(client.camera_control("primary", start).await.is_err());
+        client.subscribe_stream("primary", 30).await.unwrap();
+        assert!(client.camera_control("other", start).await.is_err());
+        client.camera_control("primary", start).await.unwrap();
+        let mut frame = vec![0u8; 192 * 1024];
+        frame[..5].copy_from_slice(&[0, 0, 0, 1, 0x65]);
+        let demand = backend.readers.lock().unwrap().as_ref().unwrap().clone();
+        let wait_for = |expected: Option<u64>| {
+            let client = &client;
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while client.camera_requested(start.stream).unwrap() != expected {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("missing camera demand change");
+            }
+        };
+        assert_eq!(client.camera_requested(start.stream), Ok(None));
+        // Let a full receiver lease elapse with no frames. Heartbeats must
+        // preserve standby without activating capture or tripping a media timeout.
+        tokio::time::sleep(camera::HEARTBEAT * 3 + Duration::from_millis(200)).await;
+        assert_eq!(client.camera_requested(start.stream), Ok(None));
+        assert!(
+            client
+                .send_camera_frame(start.stream, &frame, true)
+                .is_err()
+        );
+        assert!(backend.camera_frames.lock().unwrap().is_empty());
+        demand.send(camera::Demand::Capture(44)).unwrap();
+        wait_for(Some(44)).await;
+        client.send_camera_frame(44, &frame, true).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !client.camera_confirmed(44) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("missing camera ACK");
+        assert_eq!(
+            backend.camera_frames.lock().unwrap().as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        demand.send(camera::Demand::Standby).unwrap();
+        wait_for(None).await;
+        assert!(client.send_camera_frame(44, &frame, true).is_err());
+        demand.send(camera::Demand::Capture(45)).unwrap();
+        wait_for(Some(45)).await;
+        assert!(client.send_camera_frame(44, &frame, true).is_err());
+        assert_eq!(
+            client.send_camera_frame(45, &frame, false).unwrap(),
+            camera::SendState::ForceKeyframe
+        );
+        client.send_camera_frame(45, &frame, true).unwrap();
+        for reader in 46..=65 {
+            demand.send(camera::Demand::Standby).unwrap();
+            wait_for(None).await;
+            assert!(client.send_camera_frame(reader - 1, &frame, true).is_err());
+            demand.send(camera::Demand::Capture(reader)).unwrap();
+            wait_for(Some(reader)).await;
+            assert!(!client.camera_confirmed(reader));
+            assert!(client.send_camera_frame(reader - 1, &frame, true).is_err());
+            client.send_camera_frame(reader, &frame, true).unwrap();
+        }
+        // Losing the worker, for example on Windows lock, must stop a live
+        // feed without waiting for the next heartbeat or a user action.
+        backend.readers.lock().unwrap().take();
+        drop(demand);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.camera_requested(start.stream).is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("missing close on worker exit");
+        assert!(client.send_camera_frame(65, &frame, true).is_err());
+        client
+            .camera_control("primary", camera::Control { height: 0, ..start })
+            .await
+            .unwrap();
+        assert!(client.send_camera_frame(65, &frame, true).is_err());
+        client.disconnect();
+        let _ = shutdown.send(true);
+    }
+
+    #[tokio::test]
     async fn end_to_end_krp_stream_multitouch_sync_and_sha256_apk_dedup_roundtrip() {
         let scratch = std::env::temp_dir().join(format!("kuku-remote-e2e-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&scratch).unwrap();
@@ -594,6 +731,8 @@ mod tests {
             received_navs: Arc::clone(&navs),
             installed_packages: Arc::clone(&installed),
             clipboard: Arc::new(Mutex::new(String::new())),
+            camera_frames: Mutex::default(),
+            readers: Mutex::default(),
             frame_rgba: Arc::new(sample_rgba.clone()),
         });
 
@@ -785,6 +924,8 @@ mod tests {
             received_navs: Arc::new(Mutex::new(Vec::new())),
             installed_packages: Arc::new(Mutex::new(Vec::new())),
             clipboard: Arc::new(Mutex::new(String::new())),
+            camera_frames: Mutex::default(),
+            readers: Mutex::default(),
             frame_rgba: Arc::new(vec![0u8; 32]),
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -826,6 +967,8 @@ mod tests {
             received_navs: Arc::new(Mutex::new(Vec::new())),
             installed_packages: Arc::new(Mutex::new(Vec::new())),
             clipboard: Arc::new(Mutex::new(String::new())),
+            camera_frames: Mutex::default(),
+            readers: Mutex::default(),
             frame_rgba: Arc::new(vec![0u8; 32]),
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -874,6 +1017,8 @@ mod tests {
             received_navs: Arc::new(Mutex::new(Vec::new())),
             installed_packages: Arc::new(Mutex::new(Vec::new())),
             clipboard: Arc::new(Mutex::new("top-secret-clip".into())),
+            camera_frames: Mutex::default(),
+            readers: Mutex::default(),
             frame_rgba: Arc::new(vec![0xABu8; 64]),
         });
 

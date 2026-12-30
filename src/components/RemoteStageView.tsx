@@ -27,7 +27,11 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
-import { capturePointerSafe, isIosClient, remoteApi } from "../api/remote";
+import { capturePointerSafe, isIosClient, isWebControllerRuntime, remoteApi } from "../api/remote";
+import { isLocalMacClient } from "../utils/hidKeyMap";
+import { isWindowsVirtualScreen } from "../utils/windowsRetina";
+import { useWindowsRetina } from "./useWindowsRetina";
+import { resolveStreamQualityWire } from "../types/remote";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import type {
   AccountSessionView,
@@ -245,6 +249,7 @@ interface RemoteStageViewProps {
   setQuickTextInput: (v: string) => void;
   canvasRef: RefObject<HTMLCanvasElement | null>;
   canvasKey?: number;
+  onCanvasRecordingChange?: (active: boolean) => void;
   stageBoxRef?: RefObject<HTMLDivElement | null>;
   stageWrapRef?: RefObject<HTMLDivElement | null>;
   stageTransformDomRef?: RefObject<HTMLDivElement | null>;
@@ -280,6 +285,7 @@ interface RemoteStageViewProps {
     effBoxH: number;
   }) => void;
   qualityPreset?: StreamQualityPreset;
+  hwDecodeMaxHeightCapPx?: number | null;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
   targetFps?: number;
   fpsAuto?: boolean;
@@ -432,6 +438,8 @@ interface RemoteStageViewProps {
   onPixelatedChange?: (isPixelated: boolean) => void;
   onMinimapVisibilityChange?: (visible: boolean) => void;
   onStageStreamHintChange?: (hint: {
+    retinaTextKey: string;
+    retinaNativeKey: string;
     forceNative1To1: boolean;
     minAutoShortPx: number;
     viewportPhysicalShortPx: number;
@@ -953,6 +961,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     setQuickTextInput,
     canvasRef,
     canvasKey = 0,
+    onCanvasRecordingChange,
     stageBoxRef,
     stageWrapRef,
     stageTransformDomRef,
@@ -969,6 +978,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     lastDesktopFocusNormRef,
     onMobileObstacleMetricsChange,
     qualityPreset = "auto",
+    hwDecodeMaxHeightCapPx = null,
     onChangeQualityPreset,
     targetFps = 60,
     fpsAuto = true,
@@ -2169,6 +2179,55 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   savedResPoliciesRef.current = savedResPolicies;
   const activeSavedSystemScaleRef = useRef(activeSavedSystemScale);
   activeSavedSystemScaleRef.current = activeSavedSystemScale;
+  const retinaEligible = Boolean(
+    !isMobile && !isIosClient() && isLocalMacClient() && !isWebControllerRuntime() &&
+    activeHost && activeTarget && isWindowsVirtualScreen(activeTarget)
+  );
+  const retina = useWindowsRetina({
+    hostId: activeHost?.host_id ?? "",
+    targetId: activeTarget?.id ?? "",
+    eligible: retinaEligible,
+    adaptive: stageViewportState.scaleMode === "adaptive",
+    connected: Boolean(activeHost?.connected),
+    suspended: Boolean(
+      !isTargetRunning || viewOnlyMode || reconnectStatus?.active || handoffHold
+    ),
+    fullscreen: isFullscreen,
+    view: {
+      width: isCssRotated90 ? displayFrameSize.height : displayFrameSize.width,
+      height: isCssRotated90 ? displayFrameSize.width : displayFrameSize.height,
+      dpr: liveDpr,
+    },
+    reconnect: streamReconnectNonce,
+    policy: activeSavedResPolicy,
+    savedScale: activeSavedSystemScale?.applyOnConnect ? activeSavedSystemScale.scalePercent : null,
+    stream: streamStats,
+    maxShortEdge: resolveStreamQualityWire(qualityPreset, {
+      forceNative1To1: true,
+      dataSaver,
+      hwDecodeMaxHeightCapPx: dataSaver
+        ? Math.min(1080, hwDecodeMaxHeightCapPx ?? 1080)
+        : hwDecodeMaxHeightCapPx,
+    }).maxHeightPx,
+    onApplied: () => {
+      onDisplayResolutionAppliedRef.current?.();
+      setDisplayModesRefreshNonce((n) => n + 1);
+    },
+    onFailure: (error) => onShowToastRef.current?.(localizeRemoteError(error, tRef.current)),
+  });
+  const changeRetinaMode = (enabled: boolean, restore = true, temporary = false) => {
+    if (!retinaEligible) return;
+    const key = activeDesktopTargetKey;
+    appliedConnEpochRef.current = `${key}::${streamReconnectNonce}`;
+    autoHiDpiProbedRef.current.add(key);
+    fitOscillationGuardRef.current.reset(key);
+    setFitWindowMap((prev) => prev[key] ? { ...prev, [key]: false } : prev);
+    retina.setEnabled(enabled, restore, temporary);
+    if (enabled) {
+      onResetViewport?.();
+      if (stageViewportState.scaleMode !== "adaptive") onChangeStageScaleMode?.("adaptive");
+    }
+  };
   const activeTargetResolutionRef = useRef(activeTarget?.resolution ?? null);
   activeTargetResolutionRef.current = activeTarget?.resolution ?? null;
   const isCssRotatedRef = useRef(isCssRotated90);
@@ -2283,6 +2342,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   // - `on_connect`: Automatically switches the controlled display to the saved resolution (or `fit_window` / `match_mobile`).
   // - `permanent`: Protects HiDPI & stream resolution ceiling (and re-applies on legacy un-upgraded hosts).
   useEffect(() => {
+    if (retina.enabled || (retina.disabledByUser && activeSavedResPolicy?.kind === "fit_window")) {
+      // Do not race the Retina resize with a saved 4K/150% connection rule.
+      appliedConnEpochRef.current = `${activeDesktopTargetKey}::${streamReconnectNonce}`;
+      return;
+    }
     if (
       !activeDesktopTargetKey ||
       !activeHost?.connected ||
@@ -2320,6 +2384,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       if (
         !isMobile &&
         activeDesktopSessionKey &&
+        !retina.disabledByUser &&
         stagePrefs.defaultFitWindowResolutionOnConnect
       ) {
         fitWindowEdidHintShownRef.current.delete(activeDesktopSessionKey);
@@ -2664,6 +2729,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeTarget?.id,
     activeTarget?.capabilities.desktop?.is_virtual,
     stagePrefs.defaultFitWindowResolutionOnConnect,
+    retina.enabled,
+    retina.disabledByUser,
+    activeSavedResPolicy?.kind,
     stagePrefs.fitWindowDisplayTarget,
     isTargetRunning,
     isMacTarget,
@@ -2681,6 +2749,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   //   engages `2x` Retina HiDPI automatically and verifies actual application.
   useEffect(() => {
     if (
+      retina.enabled ||
       !activeDesktopTargetKey ||
       !activeHost?.connected ||
       !activeTarget ||
@@ -2784,10 +2853,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeHiDpiOverride,
     activeSavedResPolicy,
     activeSavedSystemScale,
+    retina.enabled,
     syncAppliedDisplayStateForKey,
   ]);
 
-  const fitWindowResolution = Boolean(
+  const fitWindowResolution = retina.enabled || Boolean(
     activeDesktopSessionKey &&
       fitWindowMap[activeDesktopSessionKey] &&
       stageViewportState.scaleMode === "adaptive"
@@ -2868,6 +2938,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
   useEffect(() => {
     if (
+      retina.enabled ||
       !fitWindowResolution ||
       !activeDesktopSessionKey ||
       !activeHost?.connected ||
@@ -3305,6 +3376,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     };
   }, [
     fitWindowResolution,
+    retina.enabled,
     fitWindowPermanentMap,
     activeDesktopSessionKey,
     activeDesktopTargetKey,
@@ -4303,6 +4375,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     const targetId = activeTarget.id;
     const targetKey = activeDesktopTargetKey || `${hostId}::${targetId}`;
     const wirePermanent = scope === "permanent";
+    if (retina.enabled && spec.kind !== "fit_window") {
+      changeRetinaMode(false, false, scope === "temporary");
+    }
     if (spec.kind === "match_mobile") {
       sessionMatchedMobileRef.current = true;
     } else {
@@ -4618,6 +4693,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
   useEffect(() => {
     onStageStreamHintChange?.({
+      retinaTextKey: retina.textKey,
+      retinaNativeKey: retina.nativeKey,
       forceNative1To1: stageForceNative1To1,
       minAutoShortPx: stageMinAutoShortPx,
       viewportPhysicalShortPx: stageViewportPhysicalShortPx,
@@ -4625,6 +4702,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     });
   }, [
     onStageStreamHintChange,
+    retina.textKey,
+    retina.nativeKey,
     stageForceNative1To1,
     stageMinAutoShortPx,
     stageViewportPhysicalShortPx,
@@ -5139,12 +5218,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onChangeAutoUnlock={onChangeAutoUnlock}
           onTriggerAutoUnlockNow={onTriggerAutoUnlockNow}
           fitWindowResolution={fitWindowResolution}
+          retina={retinaEligible && !viewOnlyMode ? {
+            enabled: retina.enabled,
+            limited: retina.limited,
+            pixelPercent: retina.pixelPercent,
+            preferNative: Boolean(retina.nativeKey),
+            onChange: changeRetinaMode,
+          } : undefined}
           onChangeFitWindowResolution={handleChangeFitWindowResolution}
           hiDpiOverride={activeHiDpiOverride}
           onChangeHiDpiOverride={handleChangeHiDpiOverride}
           onSyncAppliedDisplayState={handleSyncAppliedDisplayState}
           onDisplayResolutionApplied={onDisplayResolutionApplied}
-          savedDisplayResPolicy={activeSavedResPolicy}
+          savedDisplayResPolicy={retina.enabled ? null : activeSavedResPolicy}
           displayModesRefreshNonce={displayModesRefreshNonce}
           onRequestDisplayResolution={handleRequestDisplayResolution}
           onClearDisplayResolutionPolicy={handleClearDisplayResolutionPolicy}
@@ -9037,6 +9123,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       <StageCanvasRecorderOverlay
         t={t}
         canvasRef={canvasRef}
+        onRecordingChange={onCanvasRecordingChange}
         hasFirstFrame={hasFirstFrame}
         targetName={activeTarget?.name || activeHost?.host_name || "KuKu"}
         onShowToast={onShowToast}
@@ -9048,12 +9135,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 function StageCanvasRecorderOverlay({
   t,
   canvasRef,
+  onRecordingChange,
   hasFirstFrame,
   targetName,
   onShowToast,
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
   canvasRef: RefObject<HTMLCanvasElement | null>;
+  onRecordingChange?: (active: boolean) => void;
   hasFirstFrame: boolean;
   targetName: string;
   onShowToast?: (msg: string) => void;
@@ -9063,6 +9152,12 @@ function StageCanvasRecorderOverlay({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const pendingAutoStartRef = useRef(false);
+
+  useLayoutEffect(() => {
+    if (!recording) return;
+    onRecordingChange?.(true);
+    return () => onRecordingChange?.(false);
+  }, [recording, onRecordingChange]);
 
   const stopAndSaveRecording = () => {
     const rec = recorderRef.current;
@@ -9104,6 +9199,10 @@ function StageCanvasRecorderOverlay({
         }
       };
       recorder.onstop = () => {
+        if (recorderRef.current === recorder) {
+          recorderRef.current = null;
+          setRecording(false);
+        }
         const mime = recorder.mimeType || chosenMime || "video/webm";
         const ext = mime.includes("mp4") ? "mp4" : "webm";
         const blob = new Blob(chunksRef.current, { type: mime });

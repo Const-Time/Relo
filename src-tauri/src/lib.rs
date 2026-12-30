@@ -5,6 +5,7 @@
 //! to `kuku-remote-backend`.
 
 pub mod boss_key;
+mod camera;
 pub mod cloud_commands;
 pub mod commands;
 pub mod desktop_tray;
@@ -1321,6 +1322,7 @@ pub struct WindowNotchGeometry {
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn kuku_macos_set_borderless_fullscreen(ns_window_ptr: usize, enabled: i32) -> i32;
+    fn kuku_macos_stage_focus_changed(ns_window_ptr: usize);
     fn kuku_macos_is_borderless_fullscreen(ns_window_ptr: usize) -> i32;
     fn kuku_macos_clear_borderless_fullscreen(ns_window_ptr: usize);
     fn kuku_macos_get_window_notch_geometry(
@@ -1379,6 +1381,9 @@ pub(crate) fn macos_set_borderless_fullscreen(
     let ok = unsafe { kuku_macos_set_borderless_fullscreen(ns_win, i32::from(fullscreen)) };
     if fullscreen && ok == 0 {
         return Err("failed to enter macOS borderless fullscreen".to_owned());
+    }
+    if is_stage_remote_window_label(win.label()) {
+        unsafe { kuku_macos_stage_focus_changed(ns_win) };
     }
     Ok(())
 }
@@ -1537,6 +1542,10 @@ pub(crate) fn close_remote_windows_for_host(app: &AppHandle, host_id: &str) {
 
 #[cfg(not(mobile))]
 pub(crate) fn untrack_remote_vm_window(app: &AppHandle, label: &str) -> Vec<UntrackedWindowHost> {
+    // A programmatic close can hide the webview and wait on network teardown
+    // long before Tauri reports CloseRequested / Destroyed.
+    #[cfg(target_os = "macos")]
+    camera::close_window(label);
     flush_stage_window_bounds(app, label, true);
     let Some(st) = app.try_state::<RemoteAppState>() else {
         return Vec::new();
@@ -3290,9 +3299,19 @@ fn run_gui_app() {
 
     let builder = builder
         .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+                camera::close_window(window.label());
+            }
             #[cfg(not(mobile))]
             match event {
                 tauri::WindowEvent::Focused(true) => {
+                    #[cfg(target_os = "macos")]
+                    if is_stage_remote_window_label(window.label())
+                        && let Ok(ptr) = window.ns_window()
+                    {
+                        unsafe { kuku_macos_stage_focus_changed(ptr as usize) };
+                    }
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
                         crate::system_key_hook::on_window_focused(window.label());
                         #[cfg(target_os = "windows")]
@@ -4219,6 +4238,11 @@ fn run_gui_app() {
             commands::release_remote_modifiers,
             commands::set_remote_auto_clipboard,
             commands::set_remote_lock_on_disconnect,
+            camera::set_host_allow_camera_uplink,
+            camera::list_uplink_cameras,
+            camera::camera_uplink_preference,
+            camera::start_camera_uplink,
+            camera::update_camera_uplink,
             commands::set_mic_uplink,
             commands::send_mic_uplink_frame,
             commands::get_host_mic_uplink_status,

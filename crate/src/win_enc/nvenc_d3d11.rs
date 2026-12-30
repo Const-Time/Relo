@@ -1843,8 +1843,9 @@ impl WinD3d11NvencEncoder {
         max_short_edge_px: u32,
         force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool, u32, u32), String> {
-        let (even_w, even_h) =
-            crate::h264_vt::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
+        let (even_w, even_h) = crate::h264_vt::compute_windows_encode_dims(
+            src_w, src_h, max_short_edge_px, self.wire_codec(),
+        );
         if even_w != self.width || even_h != self.height {
             self.reconfigure_dimensions(even_w, even_h)?;
         }

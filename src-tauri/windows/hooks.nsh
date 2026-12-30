@@ -43,6 +43,13 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; The Frame Server runs as Local Service and requires a machine-wide COM class.
+  IfFileExists "$INSTDIR\camera\kuku_camera.dll" 0 kuku_no_camera
+    SetRegView 64
+    WriteRegStr HKLM "Software\Classes\CLSID\{EBFE1E4A-F941-4187-A1F3-CC7A78E0F19C}\InprocServer32" "" "$INSTDIR\camera\kuku_camera.dll"
+    WriteRegStr HKLM "Software\Classes\CLSID\{EBFE1E4A-F941-4187-A1F3-CC7A78E0F19C}\InprocServer32" "ThreadingModel" "Both"
+    SetRegView lastused
+  kuku_no_camera:
   ; Rewrite any legacy HKCU Run entry to point to the new perMachine $INSTDIR binary
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "KuKuRemote"
   ${If} $0 != ""
@@ -59,6 +66,11 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  SetRegView 64
+  ReadRegStr $0 HKLM "Software\Classes\CLSID\{EBFE1E4A-F941-4187-A1F3-CC7A78E0F19C}\InprocServer32" ""
+  StrCmp $0 "$INSTDIR\camera\kuku_camera.dll" 0 +2
+    DeleteRegKey HKLM "Software\Classes\CLSID\{EBFE1E4A-F941-4187-A1F3-CC7A78E0F19C}"
+  SetRegView lastused
   nsExec::ExecToLog 'sc stop KuKuRemoteService'
   nsExec::ExecToLog 'sc delete KuKuRemoteService'
   nsExec::ExecToLog 'taskkill /F /IM kuku-remote-app.exe'

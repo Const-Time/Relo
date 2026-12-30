@@ -1,5 +1,6 @@
 // Windows Desktop Host Implementation (`DXGI` + `WGC` + `GDI` + `SendInput`)
 use super::*;
+use crate::win_vdd::output::{self as vdd_output, WinCcdModeInfo, WinCcdPathInfo};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
@@ -988,7 +989,7 @@ fn expected_win_slot_dims(mon: &DesktopMonitorInfo, raw_max_h: u32) -> (u32, u32
         super::compute_all_monitors_canvas_dims(mon.width, mon.height, raw_max_h)
     } else {
         let eff_cap = compute_win_capture_max_h(mon.width, mon.height, raw_max_h);
-        kuku_remote::h264_vt::compute_scaled_even_dims(mon.width, mon.height, eff_cap)
+        kuku_remote::h264_vt::compute_windows_capture_dims(mon.width, mon.height, eff_cap)
     }
 }
 
@@ -1351,7 +1352,7 @@ unsafe fn read_d3d11_mapped_to_rgba(
     if pitch < src_row_bytes {
         return None;
     }
-    let (dst_w, dst_h) = kuku_remote::h264_vt::compute_scaled_even_dims(src_w, src_h, max_h);
+    let (dst_w, dst_h) = kuku_remote::h264_vt::compute_windows_capture_dims(src_w, src_h, max_h);
     let dst_row_bytes = (dst_w as usize).checked_mul(4)?;
     let total_bytes = dst_row_bytes.checked_mul(dst_h as usize)?;
 
@@ -1406,7 +1407,7 @@ unsafe fn read_d3d11_mapped_to_rgba(
         && dst_w.is_multiple_of(2)
         && (base as usize | pitch) & 15 == 0
     {
-        // compute_scaled_even_dims guarantees an even output width, so each
+        // compute_windows_capture_dims guarantees an even output width, so each
         // 16-byte source load produces two pixels without reading row padding.
         for (y, dst) in rgba.chunks_exact_mut(dst_row_bytes).enumerate() {
             unsafe {
@@ -1634,15 +1635,13 @@ fn is_third_party_remote_vdd_adapter(dev_str: &str, dev_id: &str) -> bool {
         || is_generic_non_mtt_idd_adapter(dev_str, dev_id)
 }
 
+#[cfg(test)]
 fn is_mtt_vdd_adapter_string(ad_name: &str) -> bool {
     crate::win_vdd::is_mtt_vdd_adapter_name(ad_name, "")
 }
 
-pub(crate) fn is_win_rdp_display_adapter_name(desc_lower: &str) -> bool {
-    let low = desc_lower.to_ascii_lowercase();
-    low.contains("microsoft remote display")
-        || low.contains("rdpudd")
-        || low.contains("rdpdd")
+pub(crate) fn is_win_rdp_display_adapter_name(description: &str) -> bool {
+    vdd_output::is_rdp_adapter(description)
 }
 
 fn is_indirect_or_virtual_adapter_name(ad_name: &str) -> bool {
@@ -2140,7 +2139,7 @@ unsafe fn update_d3d11_partial_box_mirror(
     if !is_bgra8 && !is_rgba8 {
         return None;
     }
-    let (dst_w, dst_h) = kuku_remote::h264_vt::compute_scaled_even_dims(src_w, src_h, max_h);
+    let (dst_w, dst_h) = kuku_remote::h264_vt::compute_windows_capture_dims(src_w, src_h, max_h);
     if dst_w != src_w || dst_h != src_h {
         return None;
     }
@@ -4021,30 +4020,7 @@ fn enumerate_sorted_monitors_win32() -> Vec<DesktopMonitorInfo> {
             (&mut raw_list as *mut Vec<(DesktopMonitorInfo, String)>) as isize,
         );
     }
-    // Sort deterministically (Primary first, then left-to-right, top-to-bottom, device name)
-    // so `display-0` and `display-1` NEVER swap across DPI / HDR / hotplug transitions!
-    raw_list.sort_by(|a, b| {
-        b.0.is_primary
-            .cmp(&a.0.is_primary)
-            .then_with(|| a.0.origin_x.cmp(&b.0.origin_x))
-            .then_with(|| a.0.origin_y.cmp(&b.0.origin_y))
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    raw_list
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (mut m, _))| {
-            m.id = format!("display-{idx}");
-            m.name = if m.is_virtual {
-                format!("Display {} (Virtual)", idx + 1)
-            } else if m.is_primary {
-                format!("Display {} (Primary)", idx + 1)
-            } else {
-                format!("Display {}", idx + 1)
-            };
-            m
-        })
-        .collect()
+    super::ordered_windows_monitors(raw_list)
 }
 
 fn query_virtual_screen_bounds_win32() -> (i32, i32, i32, i32) {
@@ -4198,7 +4174,14 @@ fn current_win_monitor_topology_fingerprint() -> u64 {
 }
 
 pub fn is_screen_off_virtual_takeover_active() -> bool {
+    // Prefer the virtual fallback for a lost target while its physical screen
+    // is dark. A persistent headless display is selectable like any other.
     WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire)
+        && (WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire)
+            || WIN_AUTO_VIRTUAL_DISPLAY_STATE
+                .get()
+                .and_then(|s| s.lock().ok())
+                .is_some_and(|s| s.1.is_some()))
 }
 
 fn on_win_display_topology_changed() {
@@ -4650,7 +4633,7 @@ fn maybe_uncollapse_cloned_virtual_display_win32(list: &[DesktopMonitorInfo]) ->
                 .position(|&c| c == 0)
                 .unwrap_or(dd.DeviceString.len());
             let dev_str = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
-            let is_basic = dev_str.contains("basic display") || dev_str.contains("basic render");
+            let is_basic = vdd_output::is_basic_display(&dev_str);
             let is_virt = !is_basic
                 && !is_win_rdp_display_adapter_name(&dev_str)
                 && (is_win_output_virtual(&dev_name)
@@ -4858,6 +4841,15 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             });
         }
     }
+    // Promotion only changes the default display. Windows can still open windows
+    // on the extended QEMU console. Cache and expose the same full topology.
+    let list = if promote_qemu_virtual_screen(&list) {
+        let refreshed = enumerate_sorted_monitors_win32();
+        cur_vrect = query_virtual_screen_bounds_win32();
+        refreshed
+    } else {
+        list
+    };
     let new_sig = super::hash_monitor_topology(&list);
     if list.iter().any(|m| m.native_id != 0) {
         let _ = WIN_LAST_TOPOLOGY_FINGERPRINT.compare_exchange(
@@ -4897,7 +4889,6 @@ struct WinSavedDisplayMode {
     orientation: u32,
 }
 
-const EDS_ROTATEDMODE_FLAG: u32 = 0x0000_0004;
 const DM_DISPLAYORIENTATION_FLAG: u32 = 0x0000_0080;
 const CURATED_VDD_LANDSCAPE_PRESETS: &[(u32, u32)] = &[
     (1280, 720),
@@ -4999,7 +4990,7 @@ fn is_win_output_basic_display(dev_name: &str) -> bool {
                     .position(|&c| c == 0)
                     .unwrap_or(dd.DeviceString.len());
                 let desc = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
-                return desc.contains("basic display") || desc.contains("basic render");
+                return vdd_output::is_basic_display(&desc);
             }
         }
     }
@@ -5061,10 +5052,7 @@ fn is_win_output_virtual(dev_name: &str) -> bool {
                     .position(|&c| c == 0)
                     .unwrap_or(dd.DeviceString.len());
                 let desc = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
-                return !desc.contains("basic display")
-                    && !desc.contains("basic render")
-                    && !is_win_rdp_display_adapter_name(&desc)
-                    && is_indirect_or_virtual_adapter_name(&desc);
+                return vdd_output::is_virtual_output(&desc, &utf16_z_to_string(&dd.DeviceID));
             }
         }
     }
@@ -5350,11 +5338,8 @@ fn probe_windows_virtual_display_driver_uncached() -> bool {
             }
             let desc = utf16_z_to_string(&dd.DeviceString).to_ascii_lowercase();
             let dev_id = utf16_z_to_string(&dd.DeviceID).to_ascii_lowercase();
-            if !desc.contains("basic display")
-                && !desc.contains("basic render")
-                && !is_win_rdp_display_adapter_name(&desc)
+            if vdd_output::is_virtual_output(&desc, &dev_id)
                 && !is_third_party_remote_vdd_adapter(&desc, &dev_id)
-                && is_indirect_or_virtual_adapter_name(&desc)
             {
                 return true;
             }
@@ -5382,11 +5367,11 @@ fn has_windows_virtual_display_driver() -> bool {
 
 fn apply_mode_to_windows_display_device(
     dev_name: &str,
-    dev_name_w: *const u16,
+    device: &[u16],
     target_w: u32,
     target_h: u32,
     target_hz: u32,
-    pos_x: i32,
+    position: (i32, i32),
 ) -> WinApplyModeResult {
     use windows::Win32::Graphics::Gdi::{
         DEVMODE_DISPLAY_ORIENTATION, DEVMODE_FIELD_FLAGS, DEVMODEW, ENUM_CURRENT_SETTINGS,
@@ -5401,6 +5386,7 @@ fn apply_mode_to_windows_display_device(
     const DM_BITSPERPEL: u32 = 0x0004_0000;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
 
+    let dev_name_w = device.as_ptr();
     let cur_orient = unsafe {
         let mut cur_dm = DEVMODEW {
             dmSize: size_of::<DEVMODEW>() as u16,
@@ -5418,6 +5404,7 @@ fn apply_mode_to_windows_display_device(
             0
         }
     };
+    let mode_flags = crate::win_vdd::display_device_mode_flags(device).unwrap_or(0);
     let mut target_orient: Option<u32> = None;
     let mut best_hz: u32 = 0;
     let mut enum_modes_count: u32 = 0;
@@ -5431,7 +5418,7 @@ fn apply_mode_to_windows_display_device(
                 windows::core::PCWSTR(dev_name_w),
                 ENUM_DISPLAY_SETTINGS_MODE(idx),
                 &mut enum_dm,
-                ENUM_DISPLAY_SETTINGS_FLAGS(EDS_ROTATEDMODE_FLAG),
+                ENUM_DISPLAY_SETTINGS_FLAGS(mode_flags),
             )
             .as_bool()
             {
@@ -5506,8 +5493,8 @@ fn apply_mode_to_windows_display_device(
                 fields |= DM_DISPLAYFREQUENCY;
             }
             dm.dmFields = DEVMODE_FIELD_FLAGS(fields);
-            dm.Anonymous1.Anonymous2.dmPosition.x = pos_x;
-            dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+            dm.Anonymous1.Anonymous2.dmPosition.x = position.0;
+            dm.Anonymous1.Anonymous2.dmPosition.y = position.1;
 
             unsafe {
                 let staged = ChangeDisplaySettingsExW(
@@ -5551,8 +5538,8 @@ fn apply_mode_to_windows_display_device(
                 if let Some(hz) = candidate_hz {
                     minimal_dm.dmDisplayFrequency = hz;
                 }
-                minimal_dm.Anonymous1.Anonymous2.dmPosition.x = pos_x;
-                minimal_dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+                minimal_dm.Anonymous1.Anonymous2.dmPosition.x = position.0;
+                minimal_dm.Anonymous1.Anonymous2.dmPosition.y = position.1;
 
                 let retry_rc = ChangeDisplaySettingsExW(
                     dev_name_w,
@@ -5618,10 +5605,7 @@ fn enumerate_win_display_adapter_entries() -> Vec<WinDisplayAdapterEntry> {
             let desc = utf16_z_to_string(&dd.DeviceString);
             let dev_str = desc.to_ascii_lowercase();
             let dev_id = utf16_z_to_string(&dd.DeviceID).to_ascii_lowercase();
-            let looks_virtual = !dev_str.contains("basic display")
-                && !dev_str.contains("basic render")
-                && !is_win_rdp_display_adapter_name(&dev_str)
-                && is_indirect_or_virtual_adapter_name(&dev_str);
+            let looks_virtual = vdd_output::is_virtual_output(&dev_str, &dev_id);
             let attached = (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
             let primary = (dd.StateFlags.0 & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
             out.push(WinDisplayAdapterEntry {
@@ -5680,68 +5664,33 @@ fn try_attach_idle_windows_output(
     target_w: u32,
     target_h: u32,
     target_hz: u32,
-    pos_x: i32,
-    prefer_virtual_only: bool,
+    position: (i32, i32),
     failed_devices: &mut std::collections::HashSet<(String, u32, u32)>,
 ) -> Option<String> {
-    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
-    const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
-    const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
-
-    unsafe {
-        for dev_idx in 0..WIN_ENUM_DISPLAY_DEVICES_CAP {
-            let mut dd = DISPLAY_DEVICEW {
-                cb: size_of::<DISPLAY_DEVICEW>() as u32,
-                ..Default::default()
-            };
-            if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
-                break;
+    for entry in enumerate_win_display_adapter_entries() {
+        if entry.attached
+            || !entry.looks_virtual
+            || is_third_party_remote_vdd_adapter(&entry.dev_str, &entry.dev_id)
+        {
+            continue;
+        }
+        let fail_key = (entry.dev_name.to_ascii_lowercase(), target_w, target_h);
+        if failed_devices.contains(&fail_key) {
+            continue;
+        }
+        match apply_mode_to_windows_display_device(
+            &entry.dev_name,
+            &wide_z(&entry.dev_name),
+            target_w,
+            target_h,
+            target_hz,
+            position,
+        ) {
+            WinApplyModeResult::Applied => return Some(entry.dev_name),
+            WinApplyModeResult::Failed => {
+                failed_devices.insert(fail_key);
             }
-            if (dd.StateFlags.0 & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0
-                || (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0
-            {
-                continue;
-            }
-            let dev_name = utf16_z_to_string(&dd.DeviceName);
-            if dev_name.is_empty() {
-                continue;
-            }
-            let dev_str = utf16_z_to_string(&dd.DeviceString).to_ascii_lowercase();
-            let dev_id = utf16_z_to_string(&dd.DeviceID).to_ascii_lowercase();
-            if is_third_party_remote_vdd_adapter(&dev_str, &dev_id) {
-                continue;
-            }
-            let looks_virtual = !dev_str.contains("basic display")
-                && !dev_str.contains("basic render")
-                && !is_win_rdp_display_adapter_name(&dev_str)
-                && is_indirect_or_virtual_adapter_name(&dev_str);
-            if prefer_virtual_only && !looks_virtual {
-                continue;
-            }
-            if !prefer_virtual_only
-                && (dev_str.contains("basic render") || dev_str.contains("basic display"))
-            {
-                continue;
-            }
-            let fail_key = (dev_name.to_ascii_lowercase(), target_w, target_h);
-            if failed_devices.contains(&fail_key) {
-                continue;
-            }
-
-            match apply_mode_to_windows_display_device(
-                &dev_name,
-                dd.DeviceName.as_ptr(),
-                target_w,
-                target_h,
-                target_hz,
-                pos_x,
-            ) {
-                WinApplyModeResult::Applied => return Some(dev_name),
-                WinApplyModeResult::Failed => {
-                    failed_devices.insert(fail_key);
-                }
-                WinApplyModeResult::NoModes => {}
-            }
+            WinApplyModeResult::NoModes => {}
         }
     }
     None
@@ -5758,7 +5707,6 @@ fn try_adopt_attached_virtual_windows_output(
     target_w: u32,
     target_h: u32,
     target_hz: u32,
-    pos_x: i32,
     before_attached_virtual: &std::collections::HashSet<String>,
     already_tracked: &std::collections::HashSet<String>,
     extend_budget: &mut u8,
@@ -5792,7 +5740,12 @@ fn try_adopt_attached_virtual_windows_output(
     // unattached under "PC screen only" (`att == false`), switch topology to Extend first!
     // Only consider preferred non-third-party virtual outputs so dormant ToDesk/UU or unattached
     // stale generic IDD slots never trigger bogus `SetDisplayConfig(EXTEND)` calls.
-    if has_physical && has_any_virtual && *extend_budget > 0 {
+    // A global "Extend" can wake other applications' dormant IDDs. The
+    // targeted CCD retry in create_virtual_display_internal handles MttVDD.
+    let unrelated_idle = entries
+        .iter()
+        .any(|e| !e.attached && is_third_party_remote_vdd_adapter(&e.dev_str, &e.dev_id));
+    if has_physical && has_any_virtual && !unrelated_idle && *extend_budget > 0 {
         let live_mons = enumerate_sorted_monitors_win32();
         let overlapping_origins = live_mons.len() >= 2
             && live_mons
@@ -5883,38 +5836,42 @@ fn try_adopt_attached_virtual_windows_output(
         })
         .map(|e| e.dev_name.clone())?;
 
-    let effective_x = if has_physical {
-        unsafe {
-            (GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN)).max(pos_x)
-        }
-    } else {
-        0
-    };
+    // An attached monitor already has a position. Appending it to the bounding
+    // rectangle (which includes the monitor itself) introduces a gap.
+    let live = enumerate_sorted_monitors_win32();
+    let current = live.iter().find(|m| {
+        resolve_win_monitor_device(m).is_some_and(|(_, k)| k.eq_ignore_ascii_case(&candidate))
+    });
+    let position = current
+        .map(|m| (m.origin_x, m.origin_y))
+        .unwrap_or_else(|| {
+            vdd_output::adjacent_position(
+                live.iter()
+                    .map(|m| (m.origin_x, m.origin_y, m.width, m.height)),
+            )
+        });
     let dev_w = wide_z(&candidate);
     let fail_key = (candidate.to_ascii_lowercase(), target_w, target_h);
     let mode_res = if failed_devices.contains(&fail_key) {
         WinApplyModeResult::Failed
     } else {
         apply_mode_to_windows_display_device(
-            &candidate,
-            dev_w.as_ptr(),
-            target_w,
-            target_h,
-            target_hz,
-            effective_x,
+            &candidate, &dev_w, target_w, target_h, target_hz, position,
         )
     };
-    if mode_res == WinApplyModeResult::NoModes {
-        return None;
-    }
     if mode_res == WinApplyModeResult::Failed && failed_devices.insert(fail_key) {
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Warn,
             "win.vdd",
             &format!(
-                "try_adopt_attached_virtual_windows_output mode_apply_failed dev={candidate} req={target_w}x{target_h}@{target_hz} x={effective_x}"
+                "try_adopt_attached_virtual_windows_output mode_apply_failed dev={candidate} req={target_w}x{target_h}@{target_hz} pos={position:?}"
             ),
         );
+    }
+    if mode_res != WinApplyModeResult::Applied
+        && !current.is_some_and(|m| m.width == target_w && m.height == target_h)
+    {
+        return None;
     }
     if !has_physical {
         let _ = set_windows_primary_display_device(&candidate);
@@ -6063,7 +6020,7 @@ fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
             let (real_phys_cnt, _, _) = count_windows_display_kinds(&mons);
             let virt_dev_opt = mons
                 .iter()
-                .find(|m| m.id == created_id || m.is_virtual)
+                .find(|m| m.id == created_id && m.is_virtual)
                 .and_then(|m| resolve_win_monitor_device(m).map(|(_, k)| k))
                 .or_else(|| {
                     WIN_ATTACHED_VIRTUAL_OUTPUTS
@@ -6072,7 +6029,9 @@ fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
                         .and_then(|s| s.iter().next().cloned())
                 });
             if let Some(ref virt_dev) = virt_dev_opt {
-                if WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire) || real_phys_cnt == 0 {
+                if qemu_console_pair(&mons).is_some() {
+                    promote_qemu_virtual_screen(&mons);
+                } else if WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire) || real_phys_cnt == 0 {
                     let _ = set_windows_primary_display_device(virt_dev);
                 }
                 let st_lock = WIN_AUTO_VIRTUAL_DISPLAY_STATE
@@ -6112,6 +6071,91 @@ fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
     }
 }
 
+/// Recognize exactly one live QEMU basic console plus the KuKu-owned MttVDD.
+/// A third display, an RDP session, or a non-QEMU basic adapter opts out.
+fn qemu_console_pair(mons: &[DesktopMonitorInfo]) -> Option<(String, String)> {
+    let [a, b] = mons else {
+        return None;
+    };
+    if !super::is_headless_virtual_display_enabled() || a.is_virtual == b.is_virtual {
+        return None;
+    }
+    let (v, c) = if a.is_virtual { (a, b) } else { (b, a) };
+    let (_, virtual_name) = resolve_win_monitor_device(v)?;
+    let (_, console_name) = resolve_win_monitor_device(c)?;
+    let entries = enumerate_win_display_adapter_entries();
+    let console = entries
+        .iter()
+        .find(|d| d.attached && d.dev_name.eq_ignore_ascii_case(&console_name))?;
+    let mtt = entries
+        .iter()
+        .find(|d| d.attached && d.dev_name.eq_ignore_ascii_case(&virtual_name))?;
+    vdd_output::prefer_managed_screen(
+        super::is_headless_virtual_display_enabled(),
+        is_windows_remote_rdp_session(),
+        entries.iter().filter(|d| d.attached).count(),
+        vdd_output::is_qemu_console(&console.dev_str, &console.dev_id)
+            || (vdd_output::is_basic_display(&console.dev_str)
+                && query_display_paths(QDC_ACTIVE).is_ok_and(|(paths, _)| {
+                    paths.iter().any(|path| {
+                        ccd_source_name(path)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&console_name))
+                            && ccd_adapter_path(path.adapter()).is_some_and(|id| {
+                                vdd_output::is_qemu_adapter(&utf16_z_to_string(&id))
+                            })
+                    })
+                })),
+        crate::win_vdd::is_mtt_vdd_adapter_name(&mtt.dev_str, &mtt.dev_id)
+            && is_win_device_kuku_managed_virtual(&virtual_name),
+    )
+    .then_some((virtual_name, console_name))
+}
+
+/// A primary change must be a translation of *both* sources, not two
+/// overlapping monitors at (0,0). Never disable the VM's rescue console.
+fn promote_qemu_virtual_screen(mons: &[DesktopMonitorInfo]) -> bool {
+    if mons.len() != 2 || !mons.iter().any(|m| m.is_virtual && !m.is_primary) {
+        return false;
+    }
+    static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static LAST_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Ok(_guard) = BUSY.try_lock() else {
+        return false;
+    };
+    let now = win_monotonic_ms().max(1);
+    let last = LAST_ATTEMPT.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 5_000 {
+        return false;
+    }
+    let Some((vdd, console)) = qemu_console_pair(mons) else {
+        return false;
+    };
+    LAST_ATTEMPT.store(now, Ordering::Relaxed);
+    let result = (|| {
+        let (paths, mut modes) = query_display_paths(QDC_ACTIVE)?;
+        let plan =
+            vdd_output::plan_primary_pair(&paths, &mut modes, &vdd, &console, ccd_source_name)
+                .ok_or(87)?;
+        apply_validated_display_config(&plan, &modes, 0)
+    })();
+    kuku_proto::record_diag(
+        if result.is_ok() {
+            kuku_proto::DiagLevel::Info
+        } else {
+            kuku_proto::DiagLevel::Warn
+        },
+        "win.vdd",
+        &format!(
+            "qemu_primary display={vdd} console={console} rc={}",
+            result.err().unwrap_or_default()
+        ),
+    );
+    if result.is_ok() {
+        reset_win_capture_caches();
+    }
+    result.is_ok()
+}
+
 pub fn ensure_headless_virtual_display_if_needed() -> bool {
     if cfg!(test) || !super::is_headless_virtual_display_enabled() {
         return false;
@@ -6125,6 +6169,9 @@ pub fn ensure_headless_virtual_display_if_needed() -> bool {
     let mons = enumerate_sorted_monitors_win32();
     let (real_phys_cnt, virt_cnt, basic_only) = count_windows_display_kinds(&mons);
     if real_phys_cnt > 0 || virt_cnt > 0 {
+        if real_phys_cnt == 0 && virt_cnt == 1 {
+            promote_qemu_virtual_screen(&mons);
+        }
         return virt_cnt > 0;
     }
     if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
@@ -6143,6 +6190,7 @@ pub fn on_headless_virtual_display_pref_changed(enabled: bool) {
     if cfg!(test) {
         return;
     }
+    on_win_display_topology_changed();
     if enabled {
         std::thread::Builder::new()
             .name("kuku-win-headless-check".into())
@@ -6160,12 +6208,106 @@ pub fn on_headless_virtual_display_pref_changed(enabled: bool) {
     }
 }
 
+pub(crate) fn has_attached_mtt_output() -> bool {
+    enumerate_win_display_adapter_entries()
+        .iter()
+        .any(|e| e.attached && crate::win_vdd::is_mtt_vdd_adapter_name(&e.dev_str, &e.dev_id))
+}
+
+fn single_managed_mtt(mons: &[DesktopMonitorInfo]) -> Option<&DesktopMonitorInfo> {
+    let mut virt = mons.iter().filter(|m| m.is_virtual);
+    let m = virt.next()?;
+    if virt.next().is_some()
+        || !resolve_win_monitor_device(m).is_some_and(|(_, dev)| is_managed_mtt_device(&dev))
+    {
+        return None;
+    }
+    Some(m)
+}
+
+fn windows_virtual_controls(mons: &[DesktopMonitorInfo]) -> Option<super::WindowsVirtualControls> {
+    if is_windows_remote_rdp_session() {
+        return None;
+    }
+    let m = single_managed_mtt(mons)?;
+    let (dev, key) = resolve_win_monitor_device(m)?;
+    // Only show resolutions enumerated for this output. Local changes never
+    // reload a driver to synthesize a missing mode or create another screen.
+    let modes = enumerate_win_display_modes(&dev, m.width, m.height).2;
+    let resolutions = vdd_output::local_resolutions((m.width, m.height), &modes);
+    let scale = query_windows_monitor_dpi_scale(&key)
+        .map(|d| super::compute_win_ccd_scale_summary(d.min_rel, d.cur_rel, d.max_rel));
+    Some(super::WindowsVirtualControls {
+        resolutions,
+        scale_percent: scale.as_ref().map(|s| s.current_percent),
+        scale_options: scale.map(|s| s.options).unwrap_or_default(),
+        console_preserved: m.is_primary && qemu_console_pair(mons).is_some(),
+    })
+}
+
+/// Changing the existing display is intentionally a different operation from
+/// creating an additional virtual monitor for a remote multi-display session.
+pub fn adjust_local_virtual_display(
+    width: Option<u32>,
+    height: Option<u32>,
+    scale_percent: Option<u32>,
+) -> Result<super::VirtualDisplayHostStatus, String> {
+    enter_per_monitor_dpi_v2_thread();
+    if is_windows_remote_rdp_session() {
+        return Err("VIRTUAL_DISPLAY_RDP_SESSION".into());
+    }
+    let mons = enumerate_sorted_monitors_win32();
+    let m = single_managed_mtt(&mons).ok_or("VIRTUAL_DISPLAY_NO_OUTPUT")?;
+    let controls = windows_virtual_controls(&mons).ok_or("VIRTUAL_DISPLAY_NO_OUTPUT")?;
+    let (w, h) = match (width, height, scale_percent) {
+        (Some(w), Some(h), None) if controls.resolutions.contains(&(w, h)) => (w, h),
+        (None, None, Some(pct)) if controls.scale_options.contains(&pct) => (m.width, m.height),
+        (None, None, Some(_)) => return Err("DISPLAY_SCALE_UNAVAILABLE".into()),
+        _ => return Err("set_display_resolution_failed: unsupported virtual mode".into()),
+    };
+    if (w, h) != (m.width, m.height) || scale_percent.is_some() {
+        set_monitor_display_resolution(m, w, h, None, false, scale_percent)?;
+    }
+    let mut current = virtual_display_host_status();
+    for _ in 0..4 {
+        if current.windows_virtual_resolution == Some((w, h))
+            && current
+                .windows_virtual_controls
+                .as_ref()
+                .is_some_and(|c| scale_percent.is_none() || c.scale_percent == scale_percent)
+        {
+            return Ok(current);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        current = virtual_display_host_status();
+    }
+    if current.windows_virtual_resolution != Some((w, h))
+        || current.windows_virtual_controls.is_none()
+    {
+        return Err(
+            "set_display_resolution_failed: Windows did not apply the requested virtual mode"
+                .into(),
+        );
+    }
+    if scale_percent.is_some()
+        && current
+            .windows_virtual_controls
+            .as_ref()
+            .and_then(|c| c.scale_percent)
+            != scale_percent
+    {
+        return Err("DISPLAY_SCALE_UNAVAILABLE: Windows did not apply the requested scale".into());
+    }
+    Ok(current)
+}
+
 pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
+    enter_per_monitor_dpi_v2_thread();
     let probe = crate::win_vdd::probe_windows_vdd_environment();
     let mons = enumerate_sorted_monitors_win32();
     let (real_phys_cnt, virt_cnt, basic_only) = count_windows_display_kinds(&mons);
-    let mtt_adapter_count = crate::win_vdd::count_mtt_display_adapters();
-    let usable_mtt_adapters = crate::win_vdd::count_usable_mtt_display_adapters();
+    let (mtt_adapter_count, usable_mtt_adapters) =
+        crate::win_vdd::count_mtt_display_adapter_counts();
     let any_driver = probe.wudf_registered || has_windows_virtual_display_driver();
     let driver_active = crate::win_vdd::is_windows_vdd_driver_active(virt_cnt, usable_mtt_adapters);
     let can_silent_install =
@@ -6178,7 +6320,7 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
         String::new()
     };
 
-    let (status_code, detail) = crate::win_vdd::classify_windows_vdd_host_status(
+    let (mut status_code, mut detail) = crate::win_vdd::classify_windows_vdd_host_status(
         probe.os_compatible,
         probe.os_build,
         probe.iddcx_present,
@@ -6191,6 +6333,24 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
         mtt_adapter_count,
         usable_mtt_adapters,
     );
+
+    let windows_device_problem = if probe.wudf_registered && !driver_active {
+        // Code 22 is expected while the driver is intentionally parked.
+        crate::win_vdd::mtt_device_problem().filter(|&code| code != 22)
+    } else {
+        None
+    };
+    if is_windows_remote_rdp_session() {
+        status_code = "rdp_session".to_owned();
+        detail = "Virtual display changes require the Windows console session".to_owned();
+    } else if let Some(problem) = windows_device_problem {
+        status_code = "driver_problem".to_owned();
+        detail = format!("MttVDD pnp_problem={problem}");
+    }
+    let windows_virtual_resolution = mons
+        .iter()
+        .find(|m| m.is_virtual && is_managed_virtual_monitor(m))
+        .map(|m| (m.width, m.height));
 
     super::VirtualDisplayHostStatus {
         supported: true,
@@ -6205,6 +6365,14 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
         physical_display_count: real_phys_cnt,
         virtual_display_count: virt_cnt,
         basic_display_only: basic_only,
+        windows_device_problem,
+        windows_virtual_resolution,
+        windows_virtual_controls: windows_virtual_controls(&mons),
+        windows_driver_alternative: if virt_cnt == 0 && probe.kuku_managed {
+            crate::win_vdd::available_driver_switch().map(|v| v.release_version().to_owned())
+        } else {
+            None
+        },
         headless_takeover_active: WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire),
         headless_auto_enabled: super::is_headless_virtual_display_enabled(),
         can_silent_install,
@@ -6232,10 +6400,22 @@ pub fn prepare_virtual_display_driver_with_preset(
             probe.os_build
         ));
     }
+    if is_windows_remote_rdp_session() {
+        return Err(
+            "VIRTUAL_DISPLAY_RDP_SESSION: activate the display from the console session".into(),
+        );
+    }
     if activate_now {
         let w = width.unwrap_or(1920).clamp(800, 3840);
         let h = height.unwrap_or(1080).clamp(600, 2160);
         let hd = hi_dpi.unwrap_or(false);
+        // A delayed activation click can race the headless worker. Adopt its
+        // live output instead of allocating a second MttVDD in that case.
+        let mons = enumerate_sorted_monitors_win32();
+        if single_managed_mtt(&mons).is_some() {
+            promote_qemu_virtual_screen(&mons);
+            return adjust_local_virtual_display(Some(w), Some(h), None);
+        }
         let _ = create_virtual_display(w, h, 60, hd, Some("KuKu-VirtualDisplay"), None)?;
     } else {
         let mons = enumerate_sorted_monitors_win32();
@@ -6253,6 +6433,7 @@ pub fn prepare_virtual_display_driver_with_preset(
         invalidate_windows_vdd_cache();
         reset_win_capture_caches();
     }
+    promote_qemu_virtual_screen(&enumerate_sorted_monitors_win32());
     Ok(virtual_display_host_status())
 }
 
@@ -6477,11 +6658,11 @@ fn is_win_device_kuku_managed_virtual(dev_key: &str) -> bool {
     // Across process restarts or prelogin service handoffs, treat any live MttVDD output as managed
     // when KuKu Remote provisioned and owns the `MttVDD` installation (`kuku_managed_vdd.json`).
     crate::win_vdd::is_kuku_managed_mtt_vdd()
-        && enumerate_win_display_adapter_details().iter().any(|(name, desc, attached, virt)| {
-            *attached
-                && *virt
-                && name.eq_ignore_ascii_case(dev_key)
-                && is_mtt_vdd_adapter_string(desc)
+        && enumerate_win_display_adapter_entries().iter().any(|e| {
+            e.attached
+                && e.looks_virtual
+                && e.dev_name.eq_ignore_ascii_case(dev_key)
+                && crate::win_vdd::is_mtt_vdd_adapter_name(&e.dev_str, &e.dev_id)
         })
 }
 
@@ -6603,6 +6784,11 @@ fn create_virtual_display_internal(
     scale_percent: Option<u32>,
     allow_auto_install: bool,
 ) -> Result<String, String> {
+    if is_windows_remote_rdp_session() {
+        return Err(
+            "VIRTUAL_DISPLAY_RDP_SESSION: activate the display from the console session".into(),
+        );
+    }
     let target_w = width.clamp(800, 7680);
     let target_h = height.clamp(600, 4320);
     let target_hz = refresh_rate.clamp(30, 144);
@@ -6646,6 +6832,18 @@ fn create_virtual_display_internal(
         .slug();
     let mut provisioned_mtt = false;
     let mut attempted_provision_mtt = false;
+    let mut attempted_zero_output_recovery = false;
+    let mut provision = || {
+        let outcome = crate::win_vdd::provision_for_display_creation(
+            target_w,
+            target_h,
+            target_hz,
+            desired_mtt_count,
+        )?;
+        attempted_zero_output_recovery =
+            outcome == crate::win_vdd::ProvisionOutcome::ZeroOutputRecoveryAttempted;
+        Ok::<(), String>(())
+    };
     if !has_windows_virtual_display_driver() {
         if !allow_auto_install {
             if !has_attached_generic_idd {
@@ -6654,24 +6852,14 @@ fn create_virtual_display_internal(
             }
         } else {
             attempted_provision_mtt = true;
-            crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
-                target_w,
-                target_h,
-                target_hz,
-                desired_mtt_count,
-            )?;
+            provision()?;
             invalidate_windows_vdd_cache();
             provisioned_mtt = true;
         }
     } else {
         if crate::win_vdd::is_mtt_vdd_wudf_registered() {
             attempted_provision_mtt = true;
-            if let Err(err) = crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
-                target_w,
-                target_h,
-                target_hz,
-                desired_mtt_count,
-            ) {
+            if let Err(err) = provision() {
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
                     "win.vdd",
@@ -6680,6 +6868,10 @@ fn create_virtual_display_internal(
                         started_at.elapsed().as_millis()
                     ),
                 );
+                if err.contains("VIRTUAL_DISPLAY_CONFIG_FAILED") {
+                    invalidate_windows_vdd_cache();
+                    return Err(err);
+                }
                 let has_adoptable_virtual_output = enumerate_win_display_adapter_entries()
                     .iter()
                     .any(|e| {
@@ -6692,6 +6884,11 @@ fn create_virtual_display_internal(
                 if !has_adoptable_virtual_output {
                     invalidate_windows_vdd_cache();
                     dump_win_display_adapters_for_diag("mtt_provision_failed_no_vdd_output");
+                    if let Some(problem) = crate::win_vdd::mtt_device_problem() {
+                        return Err(format!(
+                            "VIRTUAL_DISPLAY_DEVICE_PROBLEM: pnp_problem={problem} {err}"
+                        ));
+                    }
                     return Err(format!(
                         "VIRTUAL_DISPLAY_PROVISION_FAILED: MttVDD is registered but ensure_windows_vdd_provisioned_and_active failed with zero adoptable virtual outputs: {err}"
                     ));
@@ -6714,7 +6911,7 @@ fn create_virtual_display_internal(
         ),
     );
 
-    let mut attempted_zero_output_recovery = false;
+    let mut last_ccd_error = None;
     for pass in 0..2u8 {
         if std::time::Instant::now() >= deadline {
             kuku_proto::record_diag(
@@ -6819,16 +7016,34 @@ fn create_virtual_display_internal(
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(140));
             }
-            let has_attached = !enumerate_sorted_monitors_win32().is_empty();
-            let pos_x = if has_attached {
-                unsafe {
-                    (GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN))
-                        .max(1920)
+            // Try once per pass, after giving normal hotplug a chance. Querying
+            // all CCD paths is expensive and must not run on every frame/retry.
+            if attempt == 3 && attempted_provision_mtt {
+                let result = extend_inactive_mtt_output(desired_mtt_count);
+                last_ccd_error = result.as_ref().err().copied();
+                kuku_proto::record_diag(
+                    if result.is_err() {
+                        kuku_proto::DiagLevel::Warn
+                    } else {
+                        kuku_proto::DiagLevel::Info
+                    },
+                    "win.vdd",
+                    &format!(
+                        "create_virtual_display phase=ccd_extend pass={pass} result={result:?}"
+                    ),
+                );
+                if result == Ok(true) {
+                    invalidate_windows_vdd_cache();
+                    failed_devices.clear();
+                    std::thread::sleep(std::time::Duration::from_millis(120));
                 }
-            } else {
-                0
-            };
-
+            }
+            let attached = enumerate_sorted_monitors_win32();
+            let position = vdd_output::adjacent_position(
+                attached
+                    .iter()
+                    .map(|m| (m.origin_x, m.origin_y, m.width, m.height)),
+            );
             let mut applied_w = target_w;
             let mut applied_h = target_h;
             let extend_before = extend_budget;
@@ -6836,8 +7051,7 @@ fn create_virtual_display_internal(
                 target_w,
                 target_h,
                 target_hz,
-                pos_x,
-                true,
+                position,
                 &mut failed_devices,
             )
             .or_else(|| {
@@ -6845,7 +7059,6 @@ fn create_virtual_display_internal(
                     target_w,
                     target_h,
                     target_hz,
-                    pos_x,
                     &before_attached_virtual,
                     &already_tracked,
                     &mut extend_budget,
@@ -6862,26 +7075,19 @@ fn create_virtual_display_internal(
                 } else {
                     &mut extend_budget
                 };
-                acquired = try_attach_idle_windows_output(
-                    1920,
-                    1080,
-                    60,
-                    pos_x,
-                    true,
-                    &mut failed_devices,
-                )
-                .or_else(|| {
-                    try_adopt_attached_virtual_windows_output(
-                        1920,
-                        1080,
-                        60,
-                        pos_x,
-                        &before_attached_virtual,
-                        &already_tracked,
-                        fallback_extend_budget,
-                        &mut failed_devices,
-                    )
-                });
+                acquired =
+                    try_attach_idle_windows_output(1920, 1080, 60, position, &mut failed_devices)
+                        .or_else(|| {
+                            try_adopt_attached_virtual_windows_output(
+                                1920,
+                                1080,
+                                60,
+                                &before_attached_virtual,
+                                &already_tracked,
+                                fallback_extend_budget,
+                                &mut failed_devices,
+                            )
+                        });
                 if acquired.is_some() {
                     applied_w = 1920;
                     applied_h = 1080;
@@ -6889,6 +7095,19 @@ fn create_virtual_display_internal(
             }
 
             if let Some(dev_name) = acquired {
+                // A successful settings change may precede monitor arrival. Do
+                // not claim a physical desktop or an unrelated IDD in the gap.
+                let Some(new_id) = enumerate_sorted_monitors_win32()
+                    .into_iter()
+                    .find(|m| {
+                        m.is_virtual
+                            && resolve_win_monitor_device(m)
+                                .is_some_and(|(_, name)| name.eq_ignore_ascii_case(&dev_name))
+                    })
+                    .map(|m| m.id)
+                else {
+                    continue;
+                };
                 let set = WIN_ATTACHED_VIRTUAL_OUTPUTS
                     .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
                 if let Ok(mut g) = set.lock() {
@@ -6919,18 +7138,6 @@ fn create_virtual_display_internal(
                 }
                 WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
                 reset_win_capture_caches();
-                let mons = enumerate_sorted_monitors_win32();
-                let new_id = mons
-                    .iter()
-                    .find(|m| {
-                        m.is_virtual
-                            && resolve_win_monitor_device(m)
-                                .is_some_and(|(_, k)| k.eq_ignore_ascii_case(&dev_name))
-                    })
-                    .or_else(|| mons.iter().rev().find(|m| m.is_virtual))
-                    .or_else(|| mons.last())
-                    .map(|m| m.id.clone())
-                    .unwrap_or_else(|| "display-1".into());
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Info,
                     "win.vdd",
@@ -6966,8 +7173,7 @@ fn create_virtual_display_internal(
     );
     dump_win_display_adapters_for_diag("no_idle_output_after_init");
     let probe = crate::win_vdd::probe_windows_vdd_environment();
-    let mtt_count = crate::win_vdd::count_mtt_display_adapters();
-    let usable_mtt_count = crate::win_vdd::count_usable_mtt_display_adapters();
+    let (mtt_count, usable_mtt_count) = crate::win_vdd::count_mtt_display_adapter_counts();
     if usable_mtt_count == 0 && crate::win_vdd::is_windows_10_build(probe.os_build) {
         return Err(format!(
             "VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED: no usable Windows virtual display output found after driver initialization (Windows 10 build {}, driver_variant={}, iddcx_present={}, pipe_reachable={}, mtt_adapter_count={mtt_count}, usable_mtt_adapters={usable_mtt_count}, MttVDD {} adapter init rejected)",
@@ -6978,7 +7184,15 @@ fn create_virtual_display_internal(
             probe.driver_variant.release_version(),
         ));
     }
-    Err("VIRTUAL_DISPLAY_IDD_MISSING: no idle Windows virtual display output found after driver initialization".into())
+    let err = vdd_output::activation_error(
+        probe.pipe_reachable,
+        mtt_count,
+        usable_mtt_count,
+        crate::win_vdd::mtt_device_problem(),
+        last_ccd_error,
+    );
+    kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "win.vdd", &err);
+    Err(err)
 }
 
 pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
@@ -7013,13 +7227,13 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
             .map(|g| g.iter().cloned().collect())
             .unwrap_or_default();
         if kuku_managed_mtt && protected_headless_auto_dev.is_none() {
-            for (name, desc, attached, virt) in enumerate_win_display_adapter_details() {
-                if attached
-                    && virt
-                    && is_mtt_vdd_adapter_string(&desc)
-                    && !items.iter().any(|d| d.eq_ignore_ascii_case(&name))
+            for e in enumerate_win_display_adapter_entries() {
+                if e.attached
+                    && e.looks_virtual
+                    && crate::win_vdd::is_mtt_vdd_adapter_name(&e.dev_str, &e.dev_id)
+                    && !items.iter().any(|d| d.eq_ignore_ascii_case(&e.dev_name))
                 {
-                    items.push(name);
+                    items.push(e.dev_name);
                 }
             }
         }
@@ -7846,51 +8060,6 @@ fn resolve_win_monitor_device(monitor: &DesktopMonitorInfo) -> Option<([u16; 32]
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct WinCcdPathSourceInfo {
-    adapter_low: u32,
-    adapter_high: i32,
-    id: u32,
-    mode_info_idx: u32,
-    status_flags: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct WinCcdPathTargetInfo {
-    adapter_low: u32,
-    adapter_high: i32,
-    id: u32,
-    mode_info_idx: u32,
-    output_technology: u32,
-    rotation: u32,
-    scaling: u32,
-    refresh_num: u32,
-    refresh_den: u32,
-    scan_line_ordering: u32,
-    target_available: i32,
-    status_flags: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct WinCcdPathInfo {
-    source_info: WinCcdPathSourceInfo,
-    target_info: WinCcdPathTargetInfo,
-    flags: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct WinCcdModeInfo {
-    info_type: u32,
-    id: u32,
-    adapter_low: u32,
-    adapter_high: i32,
-    payload: [u64; 6],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
 struct WinCcdDeviceInfoHeader {
     info_type: i32,
     size: u32,
@@ -7936,7 +8105,8 @@ fn is_win_ccd_target_physical_connected(
         return false;
     }
     let low = adapter_device_path.to_ascii_lowercase();
-    !(low.contains("root#")
+    !(vdd_output::is_qemu_adapter(&low)
+        || low.contains("root#")
         || low.contains("swd#")
         || low.contains("mttvdd")
         || low.contains("vdd")
@@ -7949,69 +8119,150 @@ fn is_win_ccd_target_physical_connected(
         || low.contains("virtual"))
 }
 
-fn has_connected_physical_ccd_target() -> bool {
-    const QDC_ALL_PATHS: u32 = 0x0000_0001;
-    const DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME: i32 = 4;
+const QDC_ACTIVE: u32 = 2;
 
-    unsafe {
-        let mut num_paths = 0u32;
-        let mut num_modes = 0u32;
-        if GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut num_paths, &mut num_modes) != 0
-            || num_paths == 0
-        {
-            return false;
+fn query_all_display_paths() -> Result<(Vec<WinCcdPathInfo>, Vec<WinCcdModeInfo>), i32> {
+    query_display_paths(1) // QDC_ALL_PATHS
+}
+
+fn query_display_paths(flags: u32) -> Result<(Vec<WinCcdPathInfo>, Vec<WinCcdModeInfo>), i32> {
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    // A hotplug can race GetDisplayConfigBufferSizes and QueryDisplayConfig.
+    for _ in 0..3 {
+        let (mut num_paths, mut num_modes) = (0, 0);
+        let rc = unsafe { GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        if num_paths == 0 {
+            return Ok((Vec::new(), Vec::new()));
         }
         let mut paths = vec![WinCcdPathInfo::default(); num_paths as usize];
-        let mut modes = vec![WinCcdModeInfo::default(); num_modes as usize];
-        if QueryDisplayConfig(
-            QDC_ALL_PATHS,
-            &mut num_paths,
-            paths.as_mut_ptr().cast(),
-            &mut num_modes,
-            modes.as_mut_ptr().cast(),
-            ptr::null_mut(),
-        ) != 0
-        {
-            return false;
+        let mut modes = vec![WinCcdModeInfo::default(); (num_modes as usize).max(1)];
+        let rc = unsafe {
+            QueryDisplayConfig(
+                flags,
+                &mut num_paths,
+                paths.as_mut_ptr().cast(),
+                &mut num_modes,
+                modes.as_mut_ptr().cast(),
+                ptr::null_mut(),
+            )
+        };
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if rc != 0 {
+            return Err(rc);
         }
         paths.truncate(num_paths as usize);
-        for p in &paths {
-            if p.target_info.target_available == 0 {
-                continue;
-            }
-            let mut adapter_name = WinCcdAdapterDeviceName {
-                header: WinCcdDeviceInfoHeader {
-                    info_type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
-                    size: size_of::<WinCcdAdapterDeviceName>() as u32,
-                    adapter_low: p.target_info.adapter_low,
-                    adapter_high: p.target_info.adapter_high,
-                    id: 0,
-                },
-                adapter_device_path: [0u16; 128],
-            };
-            let adapter_path = if DisplayConfigGetDeviceInfo(
-                (&mut adapter_name as *mut WinCcdAdapterDeviceName).cast(),
-            ) == 0
-            {
-                let len = adapter_name
-                    .adapter_device_path
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(adapter_name.adapter_device_path.len());
-                String::from_utf16_lossy(&adapter_name.adapter_device_path[..len])
-            } else {
-                String::new()
-            };
-            if is_win_ccd_target_physical_connected(
+        modes.truncate(num_modes as usize);
+        return Ok((paths, modes));
+    }
+    Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+fn ccd_source_name(path: &WinCcdPathInfo) -> Option<String> {
+    let mut source = WinCcdSourceDeviceName {
+        header: WinCcdDeviceInfoHeader {
+            info_type: 1, // DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+            size: size_of::<WinCcdSourceDeviceName>() as u32,
+            adapter_low: path.source_info.adapter_low,
+            adapter_high: path.source_info.adapter_high,
+            id: path.source_info.id,
+        },
+        view_gdi_device_name: [0; 32],
+    };
+    let rc =
+        unsafe { DisplayConfigGetDeviceInfo((&mut source as *mut WinCcdSourceDeviceName).cast()) };
+    (rc == 0).then(|| utf16_z_to_string(&source.view_gdi_device_name))
+}
+
+fn ccd_adapter_path((adapter_low, adapter_high): (u32, i32)) -> Option<[u16; 128]> {
+    const DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME: i32 = 4;
+    let mut name = WinCcdAdapterDeviceName {
+        header: WinCcdDeviceInfoHeader {
+            info_type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<WinCcdAdapterDeviceName>() as u32,
+            adapter_low,
+            adapter_high,
+            id: 0,
+        },
+        adapter_device_path: [0; 128],
+    };
+    let rc =
+        unsafe { DisplayConfigGetDeviceInfo((&mut name as *mut WinCcdAdapterDeviceName).cast()) };
+    (rc == 0).then_some(name.adapter_device_path)
+}
+
+fn has_connected_physical_ccd_target() -> bool {
+    let Ok((paths, _)) = query_all_display_paths() else {
+        return false;
+    };
+    paths.iter().any(|p| {
+        p.target_info.target_available != 0
+            && is_win_ccd_target_physical_connected(
                 p.target_info.output_technology,
                 p.target_info.target_available,
-                &adapter_path,
-            ) {
-                return true;
-            }
-        }
+                &ccd_adapter_path(p.adapter())
+                    .map(|path| utf16_z_to_string(&path))
+                    .unwrap_or_default(),
+            )
+    })
+}
+
+fn apply_validated_display_config(
+    plan: &[WinCcdPathInfo],
+    modes: &[WinCcdModeInfo],
+    extra_flags: u32,
+) -> Result<(), i32> {
+    const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x20;
+    const SDC_VALIDATE: u32 = 0x40;
+    const SDC_APPLY: u32 = 0x80;
+    let apply = |flags| unsafe {
+        SetDisplayConfig(
+            plan.len() as u32,
+            plan.as_ptr().cast(),
+            modes.len() as u32,
+            if modes.is_empty() {
+                ptr::null()
+            } else {
+                modes.as_ptr().cast()
+            },
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | flags,
+        )
+    };
+    let rc = apply(SDC_VALIDATE);
+    if rc != 0 {
+        return Err(rc);
     }
-    false
+    let rc = apply(SDC_APPLY | extra_flags);
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok(())
+}
+
+/// GDI may expose no modes for an available, inactive IDD. Ask CCD to connect
+/// just that target. Do not enable unrelated virtual adapters, change supplied
+/// modes, or persist a new default topology. GDI must still confirm the screen.
+pub(crate) fn extend_inactive_mtt_output(desired: u32) -> Result<bool, i32> {
+    const SDC_FORCE_MODE_ENUMERATION: u32 = 0x1000;
+    if is_windows_remote_rdp_session() {
+        return Err(5);
+    }
+    let (paths, modes) = query_all_display_paths()?;
+    let mut adapters = std::collections::HashMap::new();
+    let Some(plan) = vdd_output::plan_mtt_extension(&paths, desired, |adapter| {
+        *adapters.entry(adapter).or_insert_with(|| {
+            ccd_adapter_path(adapter)
+                .is_some_and(|path| crate::win_vdd::is_mtt_display_interface(&path))
+        })
+    }) else {
+        return Ok(false);
+    };
+    apply_validated_display_config(&plan, &modes, SDC_FORCE_MODE_ENUMERATION)?;
+    Ok(true)
 }
 
 fn reengage_windows_physical_displays_if_dark(reason: &str) -> bool {
@@ -8358,7 +8609,7 @@ fn compute_target_ccd_rel_and_expected_percent(
     (desired_rel, expected_percent)
 }
 
-fn is_windows_remote_rdp_session() -> bool {
+pub(crate) fn is_windows_remote_rdp_session() -> bool {
     const SM_REMOTESESSION: i32 = 0x1000;
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
@@ -8406,54 +8657,11 @@ fn query_windows_monitor_effective_dpi_hi(hmon: *mut c_void) -> Option<bool> {
 }
 
 fn query_windows_monitor_dpi_scale(dev_key: &str) -> Option<WinCcdMonitorDpiInfo> {
-    const QDC_ONLY_ACTIVE_PATHS: u32 = 0x0000_0002;
-    const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: i32 = 1;
     const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
-
+    let (paths, _) = query_display_paths(QDC_ACTIVE).ok()?;
     unsafe {
-        let mut num_paths = 0u32;
-        let mut num_modes = 0u32;
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes) != 0
-            || num_paths == 0
-        {
-            return None;
-        }
-        let mut paths = vec![WinCcdPathInfo::default(); num_paths as usize];
-        let mut modes = vec![WinCcdModeInfo::default(); num_modes as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut num_paths,
-            paths.as_mut_ptr().cast(),
-            &mut num_modes,
-            modes.as_mut_ptr().cast(),
-            ptr::null_mut(),
-        ) != 0
-        {
-            return None;
-        }
-        paths.truncate(num_paths as usize);
         for p in &paths {
-            let mut src_name = WinCcdSourceDeviceName {
-                header: WinCcdDeviceInfoHeader {
-                    info_type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: size_of::<WinCcdSourceDeviceName>() as u32,
-                    adapter_low: p.source_info.adapter_low,
-                    adapter_high: p.source_info.adapter_high,
-                    id: p.source_info.id,
-                },
-                view_gdi_device_name: [0u16; 32],
-            };
-            if DisplayConfigGetDeviceInfo((&mut src_name as *mut WinCcdSourceDeviceName).cast()) != 0
-            {
-                continue;
-            }
-            let len = src_name
-                .view_gdi_device_name
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(src_name.view_gdi_device_name.len());
-            let name = String::from_utf16_lossy(&src_name.view_gdi_device_name[..len]);
-            if !name.eq_ignore_ascii_case(dev_key) {
+            if !ccd_source_name(p).is_some_and(|name| name.eq_ignore_ascii_case(dev_key)) {
                 continue;
             }
             let mut dpi_get = WinCcdDpiScaleGet {
@@ -8817,32 +9025,14 @@ pub fn list_monitor_display_modes(
         .and_then(|g| g.get(&dev_key).map(|m| (m.width, m.height)))
         .unwrap_or(cur);
 
-    let mut unique: Vec<(u32, u32)> = Vec::new();
-    unsafe {
-        for idx in 0..2048u32 {
-            let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
-                dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
-                ..Default::default()
-            };
-            if !windows::Win32::Graphics::Gdi::EnumDisplaySettingsExW(
-                windows::core::PCWSTR(sz_dev.as_ptr()),
-                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
-                &mut dm,
-                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_FLAGS(EDS_ROTATEDMODE_FLAG),
-            )
-            .as_bool()
-            {
-                break;
-            }
-            if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 600 && dm.dmPelsHeight >= 600 {
-                let pair = (dm.dmPelsWidth, dm.dmPelsHeight);
-                if !unique.contains(&pair) {
-                    unique.push(pair);
-                }
-            }
+    let mut unique = Vec::new();
+    for (width, height, _, _) in enumerate_win_display_modes(&sz_dev, cur.0, cur.1).2 {
+        if !unique.contains(&(width, height)) {
+            unique.push((width, height));
         }
     }
-    if monitor.is_virtual && crate::win_vdd::is_mtt_vdd_wudf_registered() {
+    let is_curated_vdd = monitor.is_virtual && is_managed_mtt_device(&dev_key);
+    if is_curated_vdd {
         for &preset in CURATED_VDD_LANDSCAPE_PRESETS {
             if !unique.contains(&preset) {
                 unique.push(preset);
@@ -8893,7 +9083,6 @@ pub fn list_monitor_display_modes(
         && (dpi_info.as_ref().is_some_and(|d| {
             d.max_rel > d.min_rel || (has_hd_mode && (cur.0 < 1280 || cur.1 < 720))
         }) || current_hi_dpi);
-    let is_curated_vdd = monitor.is_virtual && crate::win_vdd::is_mtt_vdd_wudf_registered();
     let landscape_swap = if cur.0 < cur.1 {
         Some((cur.1, cur.0))
     } else {
@@ -9345,6 +9534,15 @@ fn should_inject_mtt_vdd_custom_mode(
 
 type WinEnumeratedMode = (u32, u32, u32, u32);
 
+fn is_managed_mtt_device(dev_key: &str) -> bool {
+    is_win_device_kuku_managed_virtual(dev_key)
+        && enumerate_win_display_adapter_entries().iter().any(|e| {
+            e.attached
+                && e.dev_name.eq_ignore_ascii_case(dev_key)
+                && crate::win_vdd::is_mtt_vdd_adapter_name(&e.dev_str, &e.dev_id)
+        })
+}
+
 fn enumerate_win_display_modes(
     sz_dev: &[u16; 32],
     match_w: u32,
@@ -9353,6 +9551,9 @@ fn enumerate_win_display_modes(
     let mut exact_hz: u32 = 0;
     let mut exact_orient: u32 = 0;
     let mut candidates: Vec<WinEnumeratedMode> = Vec::new();
+    let Some(flags) = crate::win_vdd::display_device_mode_flags(sz_dev) else {
+        return (0, 0, candidates);
+    };
     for idx in 0..2048u32 {
         let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
             dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
@@ -9363,7 +9564,7 @@ fn enumerate_win_display_modes(
                 windows::core::PCWSTR(sz_dev.as_ptr()),
                 windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
                 &mut dm,
-                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_FLAGS(EDS_ROTATEDMODE_FLAG),
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_FLAGS(flags),
             )
             .as_bool()
         };
@@ -9413,7 +9614,7 @@ pub fn set_monitor_display_resolution(
                 .into(),
         );
     }
-    let (sz_dev, dev_key) = resolve_win_monitor_device(monitor)
+    let (mut sz_dev, mut dev_key) = resolve_win_monitor_device(monitor)
         .ok_or_else(|| "找不到指定的 Windows 显示器句柄".to_owned())?;
     let saved_lock =
         WIN_SAVED_MODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -9746,7 +9947,7 @@ pub fn set_monitor_display_resolution(
 
         if should_inject_mtt_vdd_custom_mode(
             exact_hz,
-            monitor.is_virtual,
+            monitor.is_virtual && is_managed_mtt_device(&dev_key),
             crate::win_vdd::is_mtt_vdd_wudf_registered(),
         ) {
             let fallback_hz = candidates
@@ -9756,9 +9957,11 @@ pub fn set_monitor_display_resolution(
                 .unwrap_or(monitor.refresh_rate);
             let (inj_w, inj_h, inj_hz) =
                 normalize_mtt_vdd_custom_mode(req_w, req_h, fallback_hz);
-            let desired_mtt_count = (enumerate_win_display_adapters_state()
+            let desired_mtt_count = (enumerate_win_display_adapter_entries()
                 .iter()
-                .filter(|(_, att, virt)| *att && *virt)
+                .filter(|e| {
+                    e.attached && crate::win_vdd::is_mtt_vdd_adapter_name(&e.dev_str, &e.dev_id)
+                })
                 .count() as u32)
                 .clamp(1, 4);
             kuku_proto::record_diag(
@@ -9784,6 +9987,18 @@ pub fn set_monitor_display_resolution(
                     if attempt > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(150));
                     }
+                    // A driver reload can allocate a new GDI name. Never apply
+                    // a stale device name to the fallback screen or another IDD.
+                    if !is_managed_mtt_device(&dev_key) {
+                        let Some(current) = single_managed_mtt(&enumerate_sorted_monitors_win32())
+                            .filter(|_| desired_mtt_count == 1)
+                            .and_then(resolve_win_monitor_device)
+                        else {
+                            continue;
+                        };
+                        (sz_dev, dev_key) = current;
+                        candidates.clear();
+                    }
                     let (refreshed_exact_hz, refreshed_exact_orient, refreshed_candidates) =
                         enumerate_win_display_modes(&sz_dev, inj_w, inj_h);
                     if !refreshed_candidates.is_empty() {
@@ -9797,6 +10012,12 @@ pub fn set_monitor_display_resolution(
                         break;
                     }
                 }
+            }
+            if !is_managed_mtt_device(&dev_key) {
+                reset_win_capture_caches();
+                return Err(
+                    "VIRTUAL_DISPLAY_NO_OUTPUT: managed monitor disappeared during reload".into(),
+                );
             }
         }
 
@@ -23459,6 +23680,29 @@ mod win_unit_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn d3d11_mapped_retina_preserves_native_edge_and_pitch_on_wide_windows() {
+        let (w, h) = (5120u32, 1932u32);
+        let pitch = w as usize * 4 + 64;
+        let mut bgra = vec![0u8; pitch * h as usize];
+        let offset = (h as usize - 1) * pitch + (w as usize - 1) * 4;
+        bgra[offset..offset + 4].copy_from_slice(&[50, 100, 200, 255]);
+        let (out_w, out_h, pixels) = unsafe {
+            read_d3d11_mapped_to_rgba(
+                bgra.as_ptr(),
+                pitch,
+                w,
+                h,
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                compute_win_capture_max_h(w, h, h),
+                WinHdrTonemapParams::sdr_default(),
+            )
+        }
+        .expect("native Windows capture");
+        assert_eq!((out_w, out_h), (w, h));
+        assert_eq!(&pixels[pixels.len() - 4..], &[200, 100, 50, 255]);
     }
 
     #[test]

@@ -3357,6 +3357,31 @@ export const remoteApi = {
     return invoke<boolean>("hide_host_guard_for_session");
   },
 
+  listUplinkCameras(): Promise<Array<{ id: string; name: string; iphone: boolean }>> {
+    return invoke("list_uplink_cameras");
+  },
+
+  cameraUplinkPreference(hostId: string, targetId: string, forget = false): Promise<boolean | null> {
+    return invoke("camera_uplink_preference", { hostId, targetId, forget });
+  },
+
+  startCameraUplink(opts: {
+    hostId: string;
+    targetId: string;
+    selection: { deviceId: string; height: number; remember: boolean } | null;
+    request: string;
+  }): Promise<void> {
+    return invoke("start_camera_uplink", opts);
+  },
+
+  updateCameraUplink(request: string, stop: boolean): Promise<"standby" | "waking" | "live" | "recovering" | "failed" | "stopped"> {
+    return invoke("update_camera_uplink", { request, stop });
+  },
+
+  setHostAllowCameraUplink(allow: boolean): Promise<void> {
+    return invoke("set_host_allow_camera_uplink", { allow });
+  },
+
   setMicUplink(opts: {
     hostId: string;
     targetId: string;
@@ -4523,17 +4548,21 @@ export const remoteApi = {
   },
 
   prepareLocalVirtualDisplayDriver(
-    activateNow = false
+    activateNow = false,
+    driverVersion?: string
   ): Promise<import("../types/remote").VirtualDisplayHostStatus> {
     return invoke<import("../types/remote").VirtualDisplayHostStatus>(
       "prepare_local_virtual_display_driver",
-      { activateNow }
+      { activateNow, driverVersion }
     );
   },
 
   setLocalVirtualDisplayActive(
     active: boolean,
-    preset?: { width?: number; height?: number; hiDpi?: boolean }
+    preset?:
+      | { width?: number; height?: number; hiDpi?: boolean; adjustExisting?: false; scalePercent?: never }
+      | { adjustExisting: true; width: number; height: number; hiDpi?: never; scalePercent?: never }
+      | { adjustExisting: true; width?: never; height?: never; hiDpi?: never; scalePercent: number }
   ): Promise<import("../types/remote").VirtualDisplayHostStatus> {
     return invoke<import("../types/remote").VirtualDisplayHostStatus>(
       "set_local_virtual_display_active",
@@ -4542,6 +4571,8 @@ export const remoteApi = {
         width: preset?.width,
         height: preset?.height,
         hiDpi: preset?.hiDpi,
+        adjustExisting: preset?.adjustExisting,
+        scalePercent: preset?.scalePercent,
       }
     );
   },

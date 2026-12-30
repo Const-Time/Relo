@@ -524,7 +524,7 @@ void describe("Issue #110 Refactor Invariants: Persistence, ABI v1.6.0, Sandbox 
   });
 
   void it("enforces OSS Clean-Room single-license separation and headless Linux terminal rescue invariant", () => {
-    const remotePkgPath = path.default.resolve(REPO_ROOT, "kuku-remote/package.json");
+    const remotePkgPath = path.default.resolve(HERE, "../../package.json");
     const remotePkg = JSON.parse(fs.default.readFileSync(remotePkgPath, "utf8")) as {
       license?: string;
     };

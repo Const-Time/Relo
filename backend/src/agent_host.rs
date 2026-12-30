@@ -223,6 +223,8 @@ pub struct PersistedHostSecuritySettings {
     /// local virtual microphone (`docs/29` §2.1, defaults to `false`).
     #[serde(default)]
     pub allow_mic_uplink: bool,
+    #[serde(default)]
+    pub allow_camera_uplink: bool,
     /// Per-host local Authenticator TOTP connection verification mode (`docs/32` §3).
     #[serde(default)]
     pub host_totp_mode: kuku_proto::HostTotpMode,
@@ -367,6 +369,7 @@ impl Default for PersistedHostSecuritySettings {
             agent_only_mode_enabled: false,
             sensitive_app_privacy_shield: true,
             allow_mic_uplink: false,
+            allow_camera_uplink: false,
             host_totp_mode: kuku_proto::HostTotpMode::Off,
             require_totp_for_trusted: false,
             require_totp_even_with_piv: false,
@@ -614,6 +617,7 @@ pub struct LocalAgentHostBackend {
     #[allow(clippy::type_complexity)]
     lazy_idle_rgba_cache: Mutex<Option<(String, u32, u32, u32, Arc<Vec<u8>>)>>,
     mic_uplink: crate::mic_uplink::MicUplinkManager,
+    camera: crate::camera_uplink::CameraUplink,
     mobile_antifraud_acked_user_id: RwLock<Option<String>>,
     mobile_antifraud_acked_at_ms: AtomicU64,
     self_hosted_enforced: AtomicBool,
@@ -1067,6 +1071,7 @@ impl LocalAgentHostBackend {
             #[cfg(target_os = "macos")]
             lazy_idle_rgba_cache: Mutex::new(None),
             mic_uplink: crate::mic_uplink::MicUplinkManager::new(saved_sec.allow_mic_uplink),
+            camera: crate::camera_uplink::CameraUplink::new(saved_sec.allow_camera_uplink),
             mobile_antifraud_acked_user_id: RwLock::new(
                 saved_sec
                     .mobile_antifraud_acked_user_id
@@ -1355,27 +1360,10 @@ impl LocalAgentHostBackend {
     fn resolve_desktop_monitor(&self, target_id: &str) -> Option<DesktopMonitorInfo> {
         let monitors = desktop_host::list_monitors();
         #[cfg(target_os = "windows")]
-        if desktop_host::is_screen_off_virtual_takeover_active()
-            && let Some(virt) = monitors.iter().find(|m| m.is_virtual)
-        {
-            let target_is_missing_or_physical = monitors
-                .iter()
-                .find(|m| m.id == target_id)
-                .is_none_or(|m| !m.is_virtual);
-            if target_is_missing_or_physical {
-                return Some(virt.clone());
-            }
-        }
-        if target_id == desktop_host::ALL_MONITORS_TARGET_ID
-            && let Some(all_mon) = desktop_host::compute_virtual_desktop_bounds(&monitors)
-        {
-            return Some(all_mon);
-        }
-        monitors
-            .iter()
-            .find(|m| m.id == target_id)
-            .cloned()
-            .or_else(|| monitors.into_iter().next())
+        let prefer_virtual = desktop_host::is_screen_off_virtual_takeover_active();
+        #[cfg(not(target_os = "windows"))]
+        let prefer_virtual = false;
+        desktop_host::resolve_target_monitor_with_fallback(&monitors, Some(target_id), prefer_virtual)
     }
 
     #[cfg(target_os = "android")]
@@ -1403,6 +1391,7 @@ impl LocalAgentHostBackend {
             desktop_host::register_privacy_emergency_exit_callback(move || {
                 if let Some(host) = weak_self.upgrade() {
                     host.blackout_enabled.store(false, Ordering::SeqCst);
+                    host.camera.stop(None);
                     if !host.host_mute_mic_uplink_now(Some("privacy_emergency_exit")) {
                         host.notify_guard_ui_changed();
                     }
@@ -1784,6 +1773,7 @@ impl LocalAgentHostBackend {
             mobile_guard_overlay_mode: self.current_mobile_guard_overlay_mode(),
             sensitive_app_privacy_shield: self.is_sensitive_app_privacy_shield_enabled(),
             allow_mic_uplink: self.is_mic_uplink_allowed(),
+            allow_camera_uplink: self.camera.allowed(),
             allow_host_hybrid_gfx: self.allow_host_hybrid_gfx(),
             video_encoder_preference: self.video_encoder_preference(),
             host_totp_mode: self.current_host_totp_mode(),
@@ -1901,6 +1891,7 @@ impl LocalAgentHostBackend {
             }
             self.sensitive_app_privacy_shield
                 .store(saved_sec.sensitive_app_privacy_shield, Ordering::SeqCst);
+            self.camera.set_allowed(saved_sec.allow_camera_uplink);
             self.allow_mic_uplink
                 .store(saved_sec.allow_mic_uplink, Ordering::SeqCst);
             self.mic_uplink
@@ -2404,6 +2395,12 @@ impl LocalAgentHostBackend {
         Ok(pref)
     }
 
+    pub fn set_allow_camera_uplink(&self, allow: bool) {
+        self.camera.set_allowed(allow);
+        self.persist_security_settings();
+        self.notify_guard_ui_changed();
+    }
+
     pub fn set_allow_mic_uplink(&self, allow: bool) {
         let prev = self.allow_mic_uplink.swap(allow, Ordering::SeqCst);
         self.mic_uplink.set_allow_mic_uplink(allow);
@@ -2430,6 +2427,7 @@ impl LocalAgentHostBackend {
             .sensitive_app_privacy_shield
             .swap(enabled, Ordering::SeqCst);
         if enabled {
+            self.camera.stop(None);
             self.mic_uplink.host_mute(Some("privacy_shield"));
         }
         if prev != enabled {
@@ -3770,6 +3768,7 @@ impl LocalAgentHostBackend {
         self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
         self.kick_notify.notify_waiters();
         self.blackout_enabled.store(false, Ordering::SeqCst);
+        self.camera.stop(None);
         self.mic_uplink.host_mute(Some(reason));
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut g) = self.last_disconnect_reason.write() {
@@ -3837,6 +3836,7 @@ impl LocalAgentHostBackend {
         self.kick_notify.notify_waiters();
         self.shield_paused.store(true, Ordering::SeqCst);
         self.blackout_enabled.store(false, Ordering::SeqCst);
+        self.camera.stop(None);
         self.mic_uplink.host_mute(Some(reason));
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
         self.pty_mgr.close_all_terminals(true);
@@ -3906,6 +3906,7 @@ impl LocalAgentHostBackend {
     pub fn yield_for_session_takeover(&self, reason: &str) {
         self.stop_lan_listener();
         self.blackout_enabled.store(false, Ordering::SeqCst);
+        self.camera.stop(None);
         self.mic_uplink.host_mute(Some(reason));
         self.pty_mgr.close_all_terminals(true);
         if let Ok(mut list) = self.active_controllers.write() {
@@ -4578,6 +4579,9 @@ impl LocalAgentHostBackend {
             mobile_guard_overlay_mode: self.current_mobile_guard_overlay_mode(),
             sensitive_app_privacy_shield: self.is_sensitive_app_privacy_shield_enabled(),
             allow_mic_uplink: self.is_mic_uplink_allowed(),
+            allow_camera_uplink: self.camera.allowed(),
+            camera_uplink_supported: crate::camera_uplink::supported(),
+            camera_uplink_active: self.camera.active(),
             mic_uplink_supported: mic_status.supported,
             mic_uplink_active: mic_status.active,
             mic_uplink_muted_by_host: mic_status.muted_by_host,
@@ -5758,6 +5762,42 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         desktop_host::set_host_cursor_hidden(target_id, hidden)
     }
 
+    fn camera_control(
+        &self,
+        id: &str,
+        target: &str,
+        cmd: kuku_remote::camera::Control,
+    ) -> Result<Option<kuku_remote::camera::Watch>, String> {
+        if cmd.height != 0
+            && (!self.is_desktop_host()
+                || self.is_shield_paused()
+                || self.blackout_enabled.load(Ordering::SeqCst)
+                || self.query_host_lock_state(target).1)
+        {
+            return Err("camera_disabled".into());
+        }
+        let result = self.camera.control(id, target, cmd);
+        self.notify_guard_ui_changed();
+        result
+    }
+
+    fn camera_frame(
+        &self,
+        id: &str,
+        target: &str,
+        frame: kuku_remote::camera::Frame<'_>,
+    ) -> kuku_remote::camera::Feedback {
+        if self.is_shield_paused() || self.blackout_enabled.load(Ordering::SeqCst) {
+            self.camera.stop(None);
+            return kuku_remote::camera::Feedback::Stopped;
+        }
+        self.camera.frame(id, target, frame)
+    }
+
+    fn stop_camera(&self, id: &str) {
+        self.camera.stop(Some(id));
+    }
+
     fn mic_uplink_capabilities(&self) -> (bool, Vec<String>, Vec<u32>) {
         self.mic_uplink.capabilities()
     }
@@ -5802,6 +5842,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn ingest_mic_uplink_frame(&self, session_id: &str, target_id: &str, frame: &[u8]) {
         if self.is_shield_paused() || self.blackout_enabled.load(Ordering::SeqCst) {
+            self.camera.stop(None);
             self.mic_uplink.host_mute(Some("privacy_shield"));
             self.notify_guard_ui_changed();
             return;
@@ -6363,6 +6404,25 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 }
                 sess.last_activity_at_ms = now;
             }
+        #[cfg(target_os = "windows")]
+        if kind_changed
+            && activity_kind == "stream_view"
+            && let Some(id) = detail
+            && (id == desktop_host::ALL_MONITORS_TARGET_ID
+                || id
+                    .strip_prefix("display-")
+                    .is_some_and(|n| n.parse::<u32>().is_ok()))
+            && let Some(mon) = self.resolve_desktop_monitor(id)
+        {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "video.display",
+                &format!(
+                    "subscribe requested={id} resolved={} size={}x{} origin={},{} virtual={}",
+                    mon.id, mon.width, mon.height, mon.origin_x, mon.origin_y, mon.is_virtual
+                ),
+            );
+        }
         let prev_push = self.last_guard_push_ms.load(Ordering::Relaxed);
         let min_gap_ms = if kind_changed { 450 } else { 5_000 };
         if now.saturating_sub(prev_push) >= min_gap_ms {
@@ -6394,6 +6454,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn on_controller_disconnected(&self, session_id: &str) {
+        self.camera.stop(Some(session_id));
         self.mic_uplink.on_controller_disconnected(session_id);
         let (became_empty, gen_snapshot) = if let Ok(mut list) = self.active_controllers.write() {
             list.retain(|s| s.session_id != session_id);
@@ -7271,6 +7332,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             self.blackout_enabled.store(enabled, Ordering::SeqCst);
         }
         if enabled {
+            self.camera.stop(None);
             self.mic_uplink.host_mute(Some("privacy_shield"));
         }
         #[cfg(target_os = "android")]
@@ -15473,6 +15535,7 @@ mod tests {
         assert!(!minimal.allow_guest_power_control);
         assert!(!minimal.mcp_allowed);
         assert!(!minimal.allow_mic_uplink);
+        assert!(!minimal.allow_camera_uplink);
         assert_eq!(minimal.host_totp_mode, kuku_proto::HostTotpMode::Off);
         assert!(!minimal.require_totp_for_trusted);
         assert!(!minimal.require_totp_even_with_piv);
@@ -15506,6 +15569,7 @@ mod tests {
             filesystem_scope: "user_home".to_owned(),
             filesystem_scope_explicit: true,
             allow_mic_uplink: true,
+            allow_camera_uplink: true,
             host_totp_mode: kuku_proto::HostTotpMode::PasswordAndTotp,
             require_totp_for_trusted: true,
             allow_host_hybrid_gfx: false,
@@ -15528,6 +15592,7 @@ mod tests {
         assert_eq!(decoded.filesystem_scope, "user_home");
         assert!(decoded.filesystem_scope_explicit);
         assert!(decoded.allow_mic_uplink);
+        assert!(decoded.allow_camera_uplink);
         assert_eq!(decoded.host_totp_mode, kuku_proto::HostTotpMode::PasswordAndTotp);
         assert!(decoded.require_totp_for_trusted);
         assert!(!decoded.allow_host_hybrid_gfx);

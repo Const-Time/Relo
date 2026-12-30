@@ -106,6 +106,7 @@
 - **Chrome 式多标签**：把会话拖出成为独立窗口、再拖回合并；可保留主窗口，也可让主窗口自动收起。
 - **键盘体验**：Mac ↔ Windows 修饰键映射（智能混合 / 严格直通 / 全互换）、拦截系统快捷键（Win、Alt+Tab、Cmd+Tab、Cmd+Space…）、F1–F12 透传、触控板手势透传、Ctrl+Alt+Del 与锁屏快捷键。
 - **远端声音**、**智能剪贴板**（文本、图片与文件，双向复制粘贴与拖放）、**录屏与截屏**，以及多种顶栏模式（智能 / 固定 / 下拉条 / 锁定隐藏 + 悬浮球）。
+- [**按需共享 iPhone 摄像头**](docs/CAMERA_UPLINK.md)支持 Mac 连接远程 Windows 11。两端升级至完整版后，Windows 应用从 `KuKu Camera` 取视频时才会唤醒摄像头，停止取流后自动释放。
 
 ### 屏幕墙
 
@@ -305,6 +306,8 @@ gh attestation verify <下载的安装包路径> --repo kukuvm/kuku-remote
 ---
 
 ## 从源码编译与参与贡献
+
+在 **Actions → CI and desktop builds → Run workflow** 中选择 `desktop`、`macos` 或 `windows`。默认的 `desktop` 会用同一份前端生成 Apple Silicon 版 Mac 应用和 Windows x64 安装包。在运行页面的 **Artifacts** 下可下载测试包，保留 14 天。Mac 版使用临时签名，Windows 安装包未签名。
 
 各平台依赖及完整版、Lite、守护端与安卓编译说明见 **[`CONTRIBUTING.md`](./CONTRIBUTING.md)**：
 

@@ -3735,14 +3735,32 @@ fn hash_normalized_lan_ips(raw_ips: &[String]) -> u64 {
     h.finish().max(1)
 }
 
-pub fn compute_local_nic_hash_uncached() -> u64 {
-    kuku_remote::invalidate_local_lan_ip_cache();
-    let ips = kuku_remote::detect_local_lan_ips(0);
-    let val = hash_normalized_lan_ips(&ips);
-    if let Ok(mut g) = nic_hash_cache().lock() {
+fn update_nic_sample(
+    cache: &std::sync::Mutex<(std::time::Instant, u64)>,
+    ips: &[String],
+    on_change: impl FnOnce(),
+) -> u64 {
+    let val = hash_normalized_lan_ips(ips);
+    let changed = cache.lock().is_ok_and(|mut g| {
+        let previous = g.1;
         *g = (std::time::Instant::now(), val);
+        previous != 0 && previous != val
+    });
+    if changed {
+        on_change();
     }
     val
+}
+
+pub fn compute_local_nic_hash_uncached() -> u64 {
+    // poll_remote_live_meta calls this every ten seconds. Only a change of
+    // normalized addresses should invalidate the active transport's cooldown.
+    let ips = kuku_remote::discovery::refresh_local_lan_ips(0);
+    update_nic_sample(
+        nic_hash_cache(),
+        &ips,
+        kuku_remote::invalidate_local_lan_ip_cache,
+    )
 }
 
 pub fn compute_local_nic_hash_cached() -> u64 {
@@ -3835,6 +3853,9 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             guard_banner_mode: "lan_silent".to_owned(),
             mobile_guard_overlay_mode: "expanded".to_owned(),
             sensitive_app_privacy_shield: true,
+            allow_camera_uplink: false,
+            camera_uplink_supported: false,
+            camera_uplink_active: false,
             allow_mic_uplink: false,
             mic_uplink_supported: false,
             mic_uplink_active: false,
@@ -4670,6 +4691,9 @@ pub fn stop_all_agent_sessions_inner(
             guard_banner_mode: "lan_silent".to_owned(),
             mobile_guard_overlay_mode: "expanded".to_owned(),
             sensitive_app_privacy_shield: true,
+            allow_camera_uplink: false,
+            camera_uplink_supported: false,
+            camera_uplink_active: false,
             allow_mic_uplink: false,
             mic_uplink_supported: false,
             mic_uplink_active: false,
@@ -9948,6 +9972,32 @@ mod tests {
         assert!(len <= 256, "discovered_lan_hosts must stay capped at 256, got {len}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polling_live_meta_preserves_udp_cooldown_until_network_changes() {
+        let sample = std::sync::Mutex::new((std::time::Instant::now(), 0));
+        let resets = std::cell::Cell::new(0);
+        let poll = |ips: &[&str]| {
+            let ips = ips.iter().map(|ip| (*ip).to_owned()).collect::<Vec<_>>();
+            super::update_nic_sample(&sample, &ips, || {
+                assert!(sample.try_lock().is_ok());
+                resets.set(resets.get() + 1);
+            })
+        };
+        let initial = poll(&["192.168.1.2:0", "[2001:db8::1]:0"]);
+        for _ in 0..30 {
+            assert_eq!(poll(&["[2001:db8::5]:0", "192.168.1.2:1"]), initial);
+        }
+        assert_eq!(resets.get(), 0);
+        assert_ne!(poll(&["192.168.2.3:0"]), initial);
+        poll(&["192.168.2.3:0"]);
+        assert_eq!(resets.get(), 1);
+        poll(&[]);
+        poll(&[]);
+        assert_eq!(resets.get(), 2);
+        assert_eq!(poll(&["192.168.1.2:0", "[2001:db8::1]:0"]), initial);
+        assert_eq!(resets.get(), 3);
     }
 
     #[test]

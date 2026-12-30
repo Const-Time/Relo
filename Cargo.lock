@@ -3186,6 +3186,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kuku-camera"
+version = "0.1.9"
+dependencies = [
+ "tokio",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "kuku-cli"
 version = "0.1.9"
 dependencies = [
@@ -3322,10 +3331,12 @@ dependencies = [
  "flate2",
  "jni 0.21.1",
  "kuku-apk",
+ "kuku-camera",
  "kuku-core",
  "kuku-proto",
  "kuku-remote",
  "libc",
+ "openh264",
  "png",
  "rand 0.9.5",
  "reqwest",

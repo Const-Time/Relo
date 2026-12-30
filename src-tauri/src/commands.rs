@@ -6723,7 +6723,7 @@ pub fn desktop_unlock_identity(
     state: State<'_, RemoteAppState>,
 ) -> Option<String> {
     let client = get_client(&state, &host_id).ok()?;
-    unlock_identity(&client, &host_id)
+    verified_host_identity(&client, &host_id)
 }
 
 fn resolve_unlock_identity(
@@ -6749,7 +6749,7 @@ fn resolve_unlock_identity(
     Some(key)
 }
 
-fn unlock_identity(client: &KrpRemoteClient, host_id: &str) -> Option<String> {
+pub(crate) fn verified_host_identity(client: &KrpRemoteClient, host_id: &str) -> Option<String> {
     resolve_unlock_identity(
         &client.host_id,
         host_id,
@@ -6778,7 +6778,7 @@ pub async fn desktop_unlock(
 ) -> Result<bool, String> {
     let client = get_client(&state, &host_id)?;
     let password = password.map(ZeroizingString);
-    if unlock_identity(&client, &host_id).as_ref() != Some(&host_key) {
+    if verified_host_identity(&client, &host_id).as_ref() != Some(&host_key) {
         return Ok(false);
     }
     let expected = if password.is_some() {
@@ -11990,7 +11990,22 @@ pub async fn set_headless_virtual_display_pref(
 #[tauri::command]
 pub async fn prepare_local_virtual_display_driver(
     activate_now: Option<bool>,
+    driver_version: Option<String>,
 ) -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
+    if let Some(version) = driver_version {
+        #[cfg(target_os = "windows")]
+        return tokio::task::spawn_blocking(move || {
+            kuku_remote_backend::win_vdd::switch_windows_vdd_driver(&version)?;
+            Ok(crate::desktop_host::virtual_display_host_status())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = version;
+            return Err("VIRTUAL_DISPLAY_UNSUPPORTED".into());
+        }
+    }
     Box::pin(kuku_remote_backend::ops::prepare_local_virtual_display_driver(activate_now)).await
 }
 
@@ -12000,7 +12015,26 @@ pub async fn set_local_virtual_display_active(
     width: Option<u32>,
     height: Option<u32>,
     hi_dpi: Option<bool>,
+    adjust_existing: Option<bool>,
+    scale_percent: Option<u32>,
 ) -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
+    if adjust_existing.unwrap_or(false) || scale_percent.is_some() {
+        if !active || hi_dpi.is_some() {
+            return Err("set_display_resolution_failed: invalid adjustment".into());
+        }
+        #[cfg(target_os = "windows")]
+        return tokio::task::spawn_blocking(move || {
+            kuku_remote_backend::desktop_host::platform::adjust_local_virtual_display(
+                width,
+                height,
+                scale_percent,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "windows"))]
+        return Err("VIRTUAL_DISPLAY_UNSUPPORTED".into());
+    }
     Box::pin(kuku_remote_backend::ops::set_local_virtual_display_active_with_preset(
         active, width, height, hi_dpi,
     ))

@@ -16,6 +16,7 @@ pub mod agent_host;
 #[cfg(feature = "cloud")]
 pub mod app_sso;
 pub mod autostart;
+pub mod camera_uplink;
 pub mod cloud_account;
 pub mod desktop_host;
 pub mod frame_ws;
@@ -409,6 +410,12 @@ pub struct AgentHostStatusView {
     pub mobile_guard_overlay_mode: String,
     #[serde(default = "ui_pref_default_true")]
     pub sensitive_app_privacy_shield: bool,
+    #[serde(default)]
+    pub allow_camera_uplink: bool,
+    #[serde(default)]
+    pub camera_uplink_supported: bool,
+    #[serde(default)]
+    pub camera_uplink_active: bool,
     #[serde(default)]
     pub allow_mic_uplink: bool,
     #[serde(default)]
@@ -3326,6 +3333,28 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
         if raw_args.iter().any(|a| a == "--uninstall-windows-prelogin") {
             let _ = win_service::apply_windows_prelogin_uninstall_elevated();
             return Some(0);
+        }
+        if let Some(pos) = raw_args
+            .iter()
+            .position(|a| a == "--switch-windows-vdd-driver")
+        {
+            let Some(version) = raw_args.get(pos + 1) else {
+                return Some(2);
+            };
+            if !desktop_host::is_process_elevated() {
+                return Some(2);
+            }
+            return Some(match win_vdd::switch_windows_vdd_driver(version) {
+                Ok(()) => 0,
+                Err(e) => {
+                    kuku_proto::record_diag(kuku_proto::DiagLevel::Error, "win.vdd", &e);
+                    if e.starts_with("VIRTUAL_DISPLAY_REBOOT_REQUIRED") {
+                        3010
+                    } else {
+                        1
+                    }
+                }
+            });
         }
         if let Some(pos) = raw_args.iter().position(|a| a == "--provision-windows-vdd") {
             let dir_s = raw_args.get(pos + 1).map(String::as_str).unwrap_or("");

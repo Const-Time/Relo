@@ -106,6 +106,7 @@ Every official installer in [GitHub Releases](https://github.com/kukuvm/kuku-rem
 - **Chrome-style tabs**: drag a session out into its own window and drop it back to merge; keep the main window or hide it behind the stage.
 - **Keyboard done right**: Mac ↔ Windows modifier mapping (Smart Hybrid / Strict / Swap), capture of system shortcuts (Win, Alt+Tab, Cmd+Tab, Cmd+Space…), F1–F12 passthrough, trackpad gesture passthrough, Ctrl+Alt+Del and lock shortcuts.
 - **Remote audio**, **Smart Clipboard** (text, images and files, with copy/paste and drag-and-drop in both directions), **recording and screenshots**, and toolbar modes (Smart / Pinned / Pull-tab / Locked with a floating ball).
+- [**Share an iPhone camera on demand**](docs/CAMERA_UPLINK.md) from a Mac to Windows 11. With both full desktop apps updated, the Mac opens the camera when a Windows app requests video from `KuKu Camera` and releases it when requests stop.
 
 ### Screen wall
 
@@ -305,6 +306,8 @@ Official desktop builds update on three tracks: **UI bundles** in under a second
 ---
 
 ## Build from source & contribute
+
+To download matching test builds, open **Actions → CI and desktop builds → Run workflow** and choose `desktop`, `macos`, or `windows`. The default `desktop` builds both the Apple Silicon app and the Windows x64 installer from the same frontend. Look under **Artifacts** on the run page for the packages. They expire after 14 days. The Mac app is ad-hoc signed and the Windows installer is unsigned.
 
 See **[`CONTRIBUTING.md`](./CONTRIBUTING.md)** for prerequisites and the full, Lite, agent and Android builds.
 

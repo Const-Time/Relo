@@ -1,5 +1,17 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBuildCommand": "node scripts/build-windows-camera.mjs && pnpm build"
+  },
+  "bundle": {
+    "resources": { "windows/camera/": "camera/" },
+    "windows": {
+      "wix": {
+        "fragmentPaths": ["windows/camera.wxs"],
+        "componentRefs": ["KuKuCameraSource"]
+      }
+    }
+  },
   "app": {
     "windows": [
       {

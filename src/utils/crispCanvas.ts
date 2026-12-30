@@ -826,6 +826,15 @@ export class CrispFrameRenderer {
    */
   public transferStateTo(nextRenderer: CrispFrameRenderer, sharpen = true): boolean {
     nextRenderer.setPixelated(this.pixelated);
+    // Crossing the 4K threshold switches between WebGL and direct video.
+    // Repaint the resident texture before sampling a non-preserved drawing
+    // buffer, and restore into the destination's actual context type.
+    if (this.preferDirect2dVideo !== nextRenderer.preferDirect2dVideo) {
+      const snapshot = this.captureSnapshotCanvas(5120);
+      if (snapshot && nextRenderer.renderSnapshot(snapshot.canvas, snapshot.w, snapshot.h, sharpen)) {
+        return true;
+      }
+    }
     if (this.lastRgbaSnapshot) {
       const snap = this.lastRgbaSnapshot;
       nextRenderer.render(snap.data.buffer as ArrayBuffer, snap.data.byteOffset, snap.w, snap.h, sharpen);

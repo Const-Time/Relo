@@ -354,6 +354,16 @@ void describe("searchSettingsCatalog", () => {
   const zhFlat = flattenLocale(JSON.parse(fs.default.readFileSync(zhPath, "utf8")));
   const t = (key: string) => zhFlat[key] ?? key;
 
+  void it("finds the camera permission only on hosts that support it", () => {
+    const supported = { ...desktopNativeFlags, cameraUplinkSupported: true };
+    for (const query of ["\u6444\u50cf\u5934", "iPhone", "webcam"]) {
+      const hits = searchSettingsCatalog(query, supported, t);
+      assert.ok(hits.some((r) => r.menu === "security" && r.id === "sec-sec-terminal-mcp"));
+      const hidden = searchSettingsCatalog(query, desktopNativeFlags, t);
+      assert.ok(!hidden.some((r) => r.labelKey === "cameraUplink.allow"));
+    }
+  });
+
   void it("finds core settings items with English and escaped CJK queries", () => {
     const lockHits = searchSettingsCatalog("\u5e94\u7528\u9501", desktopNativeFlags, t);
     assert.ok(lockHits.some((r) => r.id === "sec-sec-app-lock"));

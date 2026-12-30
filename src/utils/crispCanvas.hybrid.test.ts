@@ -240,6 +240,59 @@ function createMockVideoFrame(w: number, h: number): VideoFrame {
 }
 
 void describe("CrispFrameRenderer KuKu-GFX hybrid compositor", () => {
+  void it("retains the last frame when resizing a Retina window across the WebGL / direct 2D boundary", () => {
+    const g = globalThis as unknown as { document?: unknown; window?: unknown };
+    const originalDoc = g.document;
+    const originalWindow = g.window;
+    const copies: CanvasImageSource[] = [];
+    const makeSurface = () => {
+      const ctx = { drawImage: (src: CanvasImageSource) => copies.push(src) };
+      return {
+        width: 0, height: 0, dataset: {}, style: {},
+        getBoundingClientRect: () => ({ width: 2560, height: 1288 }),
+        getContext: (kind: string) => kind === "2d" ? ctx : null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      } as unknown as HTMLCanvasElement;
+    };
+    g.document = { createElement: makeSurface };
+    g.window = { devicePixelRatio: 2 };
+    const rec = createMockWebGL2();
+    const screen = createMockCanvas(rec.gl);
+    const gl = new CrispFrameRenderer(screen);
+    const remote = makeSurface();
+    const direct = new CrispFrameRenderer(remote, true);
+    try {
+      gl.renderVideoFrame(createMockVideoFrame(3840, 1932));
+      const before = rec.draws.length;
+      assert.equal(gl.transferStateTo(direct), true);
+      assert.ok(rec.draws.length > before, "redraw the non-preserved GL surface before copying it");
+      assert.equal(copies[0], screen);
+      assert.equal(remote.width, 3840);
+      assert.equal(remote.height, 1932);
+
+      direct.renderVideoFrame(createMockVideoFrame(5120, 2576));
+      assert.equal(remote.width, 5120);
+      assert.equal(remote.height, 2576);
+      const restored = createMockWebGL2();
+      const next = new CrispFrameRenderer(createMockCanvas(restored.gl));
+      try {
+        assert.equal(direct.transferStateTo(next), true);
+        assert.ok(restored.draws.length > 0, "paint into WebGL before any new decoder output arrives");
+        const snapshot = next.captureSnapshotCanvas(5120);
+        assert.equal(snapshot?.w, 5120);
+        assert.equal(snapshot?.h, 2576);
+      } finally {
+        next.dispose();
+      }
+    } finally {
+      gl.dispose();
+      direct.dispose();
+      g.document = originalDoc;
+      g.window = originalWindow;
+    }
+  });
+
   void it("has zero FBO/R8UI/hybrid overhead when OFF by default", () => {
     const rec = createMockWebGL2();
     const canvas = createMockCanvas(rec.gl);

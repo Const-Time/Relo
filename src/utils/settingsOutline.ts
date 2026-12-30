@@ -55,6 +55,7 @@ export interface SettingsOutlineFlags {
   agentSupported: boolean;
   hostListening: boolean;
   hasTerminalAndMcp: boolean;
+  cameraUplinkSupported?: boolean;
   hasMcpGateway: boolean;
   mcpGatewayRunning: boolean;
   remotePowerActive: boolean;
@@ -580,6 +581,17 @@ export function buildVisibleSettingsSearchCatalog(
       icon: "shield",
       keywords:
         "host totp offline authenticator 2fa otp recovery code connection verification",
+    });
+  }
+
+  if (flags.cameraUplinkSupported) {
+    entries.push({
+      id: "sec-sec-terminal-mcp",
+      menu: "security",
+      labelKey: "cameraUplink.allow",
+      keywordsKey: "cameraUplink.allowDesc",
+      icon: "monitor",
+      keywords: "camera webcam iphone continuity video KuKu Camera on demand standby",
     });
   }
 

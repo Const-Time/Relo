@@ -4624,6 +4624,10 @@ fn detect_local_lan_raw_ips() -> Vec<std::net::IpAddr> {
         return ips.clone();
     }
 
+    refresh_local_lan_raw_ips()
+}
+
+fn refresh_local_lan_raw_ips() -> Vec<std::net::IpAddr> {
     #[cfg(unix)]
     let raw = collect_unix_lan_raw_ips();
     #[cfg(target_os = "windows")]
@@ -4632,12 +4636,20 @@ fn detect_local_lan_raw_ips() -> Vec<std::net::IpAddr> {
     let raw = collect_non_unix_fallback_lan_raw_ips();
 
     let capped = cap_ipv6_ips_per_64_prefix(raw, 2);
-    if !capped.is_empty()
-        && let Ok(mut guard) = lock.lock()
-    {
-        *guard = Some((Instant::now(), capped.clone()));
+    let lock = LOCAL_LAN_RAW_IPS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = (!capped.is_empty()).then(|| (Instant::now(), capped.clone()));
     }
     capped
+}
+
+/// Refresh only the address sample. A live session polls periodically; this
+/// observation must not reset UDP recovery or signal that the network changed.
+pub fn refresh_local_lan_ips(krp_port: u16) -> Vec<String> {
+    refresh_local_lan_raw_ips()
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, krp_port).to_string())
+        .collect()
 }
 
 /// Detects the machine's active non-loopback, non-FakeIP LAN IPv4 (`"{ip}:{krp_port}"`) and

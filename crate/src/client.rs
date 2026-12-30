@@ -2959,6 +2959,7 @@ pub struct KrpRemoteClient {
     active_host_cursor_hidden: Mutex<Option<(String, bool)>>,
     active_hybrid_gfx: Mutex<Option<ActiveHybridGfxConfig>>,
     active_preferred_codec: Mutex<Option<kuku_proto::PreferredVideoCodec>>,
+    camera_sender: Mutex<Option<crate::camera::Uplink>>,
     active_mic_uplink: Mutex<Option<ActiveMicUplinkConfig>>,
     active_lock_on_disconnect: Mutex<Option<bool>>,
     active_attached_terminals: Mutex<HashMap<String, ActiveAttachedTerminal>>,
@@ -3492,6 +3493,27 @@ impl UdpDemoteRecoveryTrack {
         self.demote_round = self.demote_round.saturating_add(1);
         let until_ms = compute_client_udp_demote_until_ms(via_relay, now_ms, self.demote_round);
         (self.demote_round, until_ms)
+    }
+
+    /// Only shorten the retry after a prior UDP failure, a working TCP path,
+    /// and a sustained train of incomplete fragments from this subscription.
+    /// An idle desktop, a single slow IDR or an old screen is not evidence.
+    fn retry_stalled(
+        &self,
+        direct_tcp: bool,
+        baseline_ms: u64,
+        first_orphan_ms: u64,
+        last_frag_ms: u64,
+        tcp_at_activation: u64,
+        tcp_received: u64,
+    ) -> bool {
+        direct_tcp
+            && self.demote_round > 0
+            && tcp_at_activation > 0
+            && tcp_received == tcp_at_activation
+            && first_orphan_ms > 0
+            && first_orphan_ms >= baseline_ms
+            && last_frag_ms.saturating_sub(first_orphan_ms) >= 800
     }
 
     fn on_healthy_udp_frame(&mut self, now_ms: u64, last_v_ms: u64) -> bool {
@@ -5434,6 +5456,7 @@ impl KrpRemoteClient {
             active_host_cursor_hidden: Mutex::new(None),
             active_hybrid_gfx: Mutex::new(None),
             active_preferred_codec: Mutex::new(None),
+            camera_sender: Mutex::new(None),
             active_mic_uplink: Mutex::new(None),
             active_lock_on_disconnect: Mutex::new(None),
             active_attached_terminals: Mutex::new(HashMap::new()),
@@ -5562,7 +5585,15 @@ impl KrpRemoteClient {
                                                 let _ = cli_bh.request_keyframe_with_flags(0);
                                             }
                                         }
-                                        if sub_track.udp_video_stall_ticks >= required_ticks {
+                                        let failed_retry = demote_track.retry_stalled(
+                                            !bh_via_relay && !is_shared_udp_session,
+                                            act_ms.max(sub_ms),
+                                            first_orphan_frag_ms,
+                                            last_frag_ms,
+                                            tcp_frames_at_act,
+                                            tcp_frames_rx,
+                                        );
+                                        if sub_track.udp_video_stall_ticks >= required_ticks || failed_retry {
                                             if should_suppress_relay_pre_frame0_udp_blackhole_demote(
                                                 bh_via_relay,
                                                 last_frag_ms,
@@ -7522,7 +7553,20 @@ impl KrpRemoteClient {
                                     return;
                                 }
                                 if let Ok(ext_pkt) = kuku_proto::KrpBinaryExtPacket::decode(bin) {
-                                    if ext_pkt.ext_id == kuku_proto::EXT_ID_UDP_STATE_SYNC_V1
+                                    if matches!(
+                                        ext_pkt.ext_id,
+                                        crate::camera::ACK | crate::camera::DEMAND
+                                    ) && ext_pkt.flags == 0
+                                        && bin.len()
+                                            == kuku_proto::EXT_ENVELOPE_HEADER_LEN
+                                                + ext_pkt.payload.len()
+                                    {
+                                        if let Ok(mut sender) = client_reader.camera_sender.lock()
+                                            && let Some(sender) = sender.as_mut()
+                                        {
+                                            sender.receive(ext_pkt.ext_id, &ext_pkt.payload);
+                                        }
+                                    } else if ext_pkt.ext_id == kuku_proto::EXT_ID_UDP_STATE_SYNC_V1
                                         && let Ok(sync) =
                                             kuku_proto::UdpStateSyncFrame::decode_payload(
                                                 &ext_pkt.payload,
@@ -11805,6 +11849,114 @@ impl KrpRemoteClient {
             KrpRpcMessage::ActionOk { detail, .. } => Ok(detail),
             other => Err(format!("unexpected HostPowerControl reply: {other:?}")),
         }
+    }
+
+    pub async fn camera_control(
+        &self,
+        target_id: &str,
+        control: crate::camera::Control,
+    ) -> Result<(), String> {
+        use crate::camera::{SCHEMA, Uplink};
+        if self.e2ee_transcript_id.is_none() || !control.valid() {
+            return Err("camera_requires_encrypted_desktop".into());
+        }
+        let payload = kuku_proto::KrpExtPayload::try_new(serde_json::json!(control))
+            .map_err(|e| e.to_string())?;
+        {
+            let mut active = self.camera_sender.lock().map_err(|_| "camera_stopped")?;
+            if control.height != 0 {
+                if active.is_some() {
+                    return Err("camera_busy".into());
+                }
+                *active = Some(Uplink::new(control.stream));
+            } else if active.as_ref().is_some_and(|s| s.arm == control.stream) {
+                *active = None;
+            }
+        }
+        let reply = self
+            .call_rpc(
+                KrpRpcRequest::KrpExtension {
+                    schema: SCHEMA.into(),
+                    must_understand: true,
+                    target_id: Some(target_id.into()),
+                    payload,
+                },
+                8,
+            )
+            .await;
+        if matches!(&reply, Ok(KrpRpcMessage::ActionOk { action, detail })
+            if action == SCHEMA && *detail == control.stream.to_string())
+        {
+            return Ok(());
+        }
+        if let Ok(mut active) = self.camera_sender.lock()
+            && active.as_ref().is_some_and(|s| s.arm == control.stream)
+        {
+            *active = None;
+        }
+        Err(reply
+            .err()
+            .unwrap_or_else(|| "unsupported_extension".into()))
+    }
+
+    pub fn camera_requested(&self, arm: u64) -> Result<Option<u64>, String> {
+        if !self.is_connected() {
+            return Err("camera_stopped".into());
+        }
+        self.camera_sender
+            .lock()
+            .map_err(|_| "camera_stopped")?
+            .as_ref()
+            .filter(|s| s.arm == arm)
+            .ok_or("camera_stopped")?
+            .requested()
+    }
+
+    /// Start a fresh encoder only for the currently requested camera reader.
+    pub fn begin_camera_capture(&self, arm: u64, stream: u64) -> Result<(), String> {
+        if !self.is_connected() || self.e2ee_transcript_id.is_none() {
+            return Err("camera_stopped".into());
+        }
+        self.camera_sender
+            .lock()
+            .map_err(|_| "camera_stopped")?
+            .as_mut()
+            .filter(|s| s.arm == arm && s.requested() == Ok(Some(stream)))
+            .and_then(|s| s.sender.as_mut())
+            .ok_or("camera_stopped")?
+            .begin_capture()
+    }
+
+    pub fn camera_confirmed(&self, stream: u64) -> bool {
+        self.camera_sender.lock().is_ok_and(|active| {
+            active
+                .as_ref()
+                .and_then(|s| s.sender.as_ref())
+                .is_some_and(|s| s.matches(stream) && s.confirmed())
+        })
+    }
+
+    pub fn send_camera_frame(
+        &self,
+        stream: u64,
+        data: &[u8],
+        keyframe: bool,
+    ) -> Result<crate::camera::SendState, String> {
+        if !self.is_connected() || self.e2ee_transcript_id.is_none() {
+            return Err("camera_stopped".into());
+        }
+        self.camera_sender
+            .lock()
+            .map_err(|_| "camera_stopped")?
+            .as_mut()
+            .filter(|s| s.requested() == Ok(Some(stream)))
+            .and_then(|s| s.sender.as_mut())
+            .ok_or("camera_stopped")?
+            .send(data, keyframe, |packet| {
+                self.tx
+                    .send(OutboundItem::Binary(packet))
+                    .map_err(|_| "camera_stopped".to_owned())
+            })
     }
 
     /// Sends a single encrypted `OP_AUDIO_UPLINK_FRAME` (`0x14`) mono microphone packet (`docs/29`).
@@ -16696,6 +16848,20 @@ mod tests {
         assert!(should_skip_pre_first_frame_stall_tick(5_000, 4_000, 12, 10));
         assert!(!should_skip_pre_first_frame_stall_tick(5_000, 5_100, 12, 10));
         assert!(!should_skip_pre_first_frame_stall_tick(5_000, 4_000, 10, 10));
+    }
+
+    #[test]
+    fn failed_direct_recovery_needs_live_orphans_and_a_proven_reliable_path() {
+        let mut track = UdpDemoteRecoveryTrack::default();
+        assert!(!track.retry_stalled(true, 1_000, 1_010, 1_900, 150, 150));
+        track.on_demote(false, 100);
+        assert!(track.retry_stalled(true, 1_000, 1_010, 1_810, 150, 150));
+        assert!(!track.retry_stalled(true, 1_000, 1_010, 1_809, 150, 150));
+        assert!(!track.retry_stalled(false, 1_000, 1_010, 1_900, 150, 150));
+        assert!(!track.retry_stalled(true, 1_000, 999, 1_900, 150, 150));
+        assert!(!track.retry_stalled(true, 1_000, 0, 0, 150, 150));
+        assert!(!track.retry_stalled(true, 1_000, 1_010, 1_900, 0, 0));
+        assert!(!track.retry_stalled(true, 1_000, 1_010, 1_900, 150, 151));
     }
 
     #[test]

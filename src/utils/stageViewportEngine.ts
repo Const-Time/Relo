@@ -177,6 +177,16 @@ export function computeStageViewportMetrics(params: {
       logicalScale = Math.max(displayWidth / frameWidth, displayHeight / frameHeight);
       rawCssWidth = frameWidth * logicalScale;
       rawCssHeight = frameHeight * logicalScale;
+    } else if (
+      params.fitWindowResolution && state.scaleMode === "adaptive" &&
+      Math.abs(displayWidth * dpr - frameWidth) <= 1 &&
+      Math.abs(displayHeight * dpr - frameHeight) <= 1
+    ) {
+      // Even video dimensions may leave one backing pixel unused. Preserve
+      // pixel alignment instead of resampling the entire desktop to fill it.
+      logicalScale = 1 / dpr;
+      rawCssWidth = frameWidth / dpr;
+      rawCssHeight = frameHeight / dpr;
     } else {
       logicalScale = Math.min(displayWidth / frameWidth, displayHeight / frameHeight);
       rawCssWidth = frameWidth * logicalScale;

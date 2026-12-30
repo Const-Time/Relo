@@ -3872,6 +3872,21 @@ pub fn run_elevated_windows_helper_and_wait_with_timeout(
     params: &str,
     timeout_ms: u32,
 ) -> Result<(), String> {
+    let exit_code = run_elevated_windows_helper_exit_code(exe_path, params, timeout_ms)?;
+    if exit_code != 0 {
+        return Err(format!("提权应用核心补丁失败 (exit={exit_code})"));
+    }
+    Ok(())
+}
+
+/// Keep the native exit code for helpers with non-fatal outcomes such as
+/// ERROR_SUCCESS_REBOOT_REQUIRED. Do not turn a timeout into a completed exit.
+#[cfg(target_os = "windows")]
+pub(crate) fn run_elevated_windows_helper_exit_code(
+    exe_path: &Path,
+    params: &str,
+    timeout_ms: u32,
+) -> Result<u32, String> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
@@ -3931,7 +3946,7 @@ pub fn run_elevated_windows_helper_and_wait_with_timeout(
 
     let launched = unsafe { ShellExecuteExW(&mut sei) };
     if launched == 0 || sei.hProcess.is_null() {
-        return Err("需要管理员权限以完成程序替换（UAC 授权被取消或失败）".into());
+        return Err("需要管理员权限（UAC 授权被取消或失败）".into());
     }
     let proc_handle = HANDLE(sei.hProcess);
     let wait_rc = unsafe { WaitForSingleObject(proc_handle, timeout_ms) };
@@ -3942,10 +3957,10 @@ pub fn run_elevated_windows_helper_and_wait_with_timeout(
         }
         let _ = CloseHandle(proc_handle);
     }
-    if wait_rc != WAIT_OBJECT_0 || exit_code != 0 {
-        return Err(format!("提权应用核心补丁失败 (exit={exit_code})"));
+    if wait_rc != WAIT_OBJECT_0 {
+        return Err(format!("等待管理员操作超时或失败 (wait={})", wait_rc.0));
     }
-    Ok(())
+    Ok(exit_code)
 }
 
 #[cfg(target_os = "windows")]

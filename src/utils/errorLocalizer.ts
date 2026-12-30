@@ -356,6 +356,37 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (raw.includes("VIRTUAL_DISPLAY_AUTO_FETCH_FAILED")) {
     return t("stage.errVirtualDisplayAutoFetchFailed");
   }
+  if (raw.includes("VIRTUAL_DISPLAY_CONFIG_FAILED")) {
+    return t("stage.errVirtualDisplayConfig");
+  }
+  if (raw.includes("VIRTUAL_DISPLAY_DEVICE_PROBLEM")) {
+    const code = /\bpnp_problem=(\d+)\b/i.exec(raw)?.[1];
+    if (code) return t("stage.errVirtualDisplayDeviceProblem", { code });
+  }
+  if (raw.includes("VIRTUAL_DISPLAY_RDP_SESSION") || raw.includes("VIRTUAL_DISPLAY_CONSOLE_REQUIRED")) {
+    return t("stage.errVirtualDisplayConsole");
+  }
+  if (raw.includes("VIRTUAL_DISPLAY_NO_OUTPUT")) {
+    return t("stage.errVirtualDisplayNoOutput");
+  }
+  if (raw.includes("VIRTUAL_DISPLAY_NO_MODES")) {
+    return t("stage.errVirtualDisplayNoModes");
+  }
+  if (raw.includes("VIRTUAL_DISPLAY_PIPE_TIMEOUT")) {
+    return t("stage.errVirtualDisplayNotResponding");
+  }
+  if (raw.includes("VIRTUAL_DISPLAY_REBOOT_REQUIRED")) {
+    return t("stage.errVirtualDisplayReboot");
+  }
+  if (raw.includes("VIRTUAL_DISPLAY_SWITCH_UNAVAILABLE") || raw.includes("VIRTUAL_DISPLAY_SWITCH_FAILED")) {
+    return t("stage.errVirtualDisplaySwitch");
+  }
+  if (
+    raw.includes("VIRTUAL_DISPLAY_ATTACH_FAILED") ||
+    /VIRTUAL_DISPLAY_IDD_MISSING:\s*no idle Windows virtual display output/i.test(raw)
+  ) {
+    return t("stage.errVirtualDisplayAttach");
+  }
   if (raw.includes("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED")) {
     return t("stage.errVirtualDisplayAutoInstallFailed");
   }

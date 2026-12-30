@@ -184,7 +184,7 @@ jobs:
           APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/macos/KuKu Remote.app"
           python3 scripts/check-store-compliance.py --dist dist --binary "$APP_BUNDLE/Contents/MacOS/kuku-remote-app"
           find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
-          codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" --entitlements src-tauri/camera.entitlements.plist "$APP_BUNDLE"
           codesign --verify --deep --strict "$APP_BUNDLE"
           tar -cf - -C "target/aarch64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-Store-macos-arm64-${VER}.app.tar.gz"
           KUKU_SKIP_APP_RESIGN=1 KUKU_APP_VERSION="$VER" bash scripts/package-remote-dmg.sh \

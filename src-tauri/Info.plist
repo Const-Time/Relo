@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSCameraUsageDescription</key>
+  <string>KuKu 远程仅在你开启共享时将所选摄像头画面传送至远程电脑。KuKu Remote shares the selected camera with your remote computer when you turn sharing on.</string>
+  <key>NSCameraUseContinuityCameraDeviceType</key>
+  <true/>
   <key>NSScreenCaptureUsageDescription</key>
   <string>KuKu 远程（KuKu Remote）需要“屏幕录制”权限以采集并共享当前 Mac 屏幕画面与系统音频。KuKu Remote requires Screen Recording access to capture and share your Mac screen and system audio during remote sessions.</string>
   <key>NSAudioCaptureUsageDescription</key>

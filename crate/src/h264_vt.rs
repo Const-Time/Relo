@@ -19,6 +19,51 @@ pub enum VideoCompressionEffort {
     AbundantNetwork,
 }
 
+/// Windows captures RGBA before the shared encoder chooses a codec. Preserve
+/// native pixels in the bounded 5K desktop range, including arbitrary window
+/// aspect ratios. Downsampling here is irreversible even for a 5K HEVC MFT.
+pub fn compute_windows_capture_dims(w: u32, h: u32, max_short: u32) -> (u32, u32) {
+    let short = w.min(h);
+    // Display changes can also echo the actual short edge back as the
+    // quality limit (e.g. 5120x1932 -> 1932). Keep the 1080p/saver box.
+    if (4097..=5120).contains(&w.max(h))
+        && (16..=2880).contains(&short)
+        && (max_short == 0 || (max_short > 1088 && short <= max_short))
+    {
+        return (w & !1, h & !1);
+    }
+    compute_scaled_even_dims(w, h, max_short)
+}
+
+/// Both the shared worker and the actual hardware encoder must agree on
+/// visible dimensions, including after a codec fallback. Dual AVC retains
+/// the same limits as single AVC.
+pub fn compute_windows_encode_dims(
+    w: u32,
+    h: u32,
+    max_short: u32,
+    codec: kuku_proto::VideoFrameCodec,
+) -> (u32, u32) {
+    if codec == kuku_proto::VideoFrameCodec::HevcAnnexB {
+        compute_windows_capture_dims(w, h, max_short)
+    } else {
+        compute_scaled_even_dims(w, h, max_short)
+    }
+}
+
+pub(crate) fn compute_stream_even_dims(
+    w: u32,
+    h: u32,
+    max_short: u32,
+    codec: kuku_proto::VideoFrameCodec,
+) -> (u32, u32) {
+    if cfg!(target_os = "windows") {
+        compute_windows_encode_dims(w, h, max_short, codec)
+    } else {
+        compute_scaled_even_dims(w, h, max_short)
+    }
+}
+
 /// Computes proportional even dimensions `(dst_w, dst_h)` bounded by `max_short_edge_px` on the
 /// short edge (`0` = keep native even dimensions within the `4096`-px H.264 hardware encoder/decoder
 /// single-axis silicon limit):
@@ -6279,8 +6324,10 @@ mod win_mf {
             }
             let target_subtype = mf_subtype_for_wire_codec(target_codec);
 
-            let orig_even_w = (width & !1).max(16);
-            let orig_even_h = (height & !1).max(16);
+            // A HEVC resize can fall back recursively to AVC with the
+            // original 5K dimensions. Clamp before negotiating the new MFT.
+            let (orig_even_w, orig_even_h) =
+                super::compute_windows_encode_dims(width, height, 0, target_codec);
             let auto_bps_sw_floor = current_win_sw_auto_bps_floor();
             let sw_explicit_qp_bounds = if auto_bps_sw_floor {
                 explicit_qp_bounds.map(|(qmin, qmax)| {
@@ -9245,8 +9292,9 @@ mod win_mf {
             max_short_edge_px: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
-            let (scaled_even_w, scaled_even_h) =
-                super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
+            let (scaled_even_w, scaled_even_h) = super::compute_windows_encode_dims(
+                src_w, src_h, max_short_edge_px, self.active_codec,
+            );
             self.encode_mft_input(
                 MftInputSource::Rgba { rgba, src_w, src_h },
                 scaled_even_w,
@@ -10316,7 +10364,9 @@ mod win_mf {
             max_short_edge_px: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
-            let (ew, eh) = super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
+            let (ew, eh) = super::compute_windows_encode_dims(
+                src_w, src_h, max_short_edge_px, self.wire_codec(),
+            );
             let pref_rebuilt = self.maybe_rebuild_for_preference_change(ew, eh);
             let eff_force_kf = force_keyframe || pref_rebuilt;
             match &mut self.inner {
@@ -10818,6 +10868,43 @@ impl DualYuv444H264Encoder {
 mod cross_platform_h264_tests {
     use super::*;
     use crate::linux_enc::ffmpeg_cli::*;
+
+    #[test]
+    fn windows_retina_preserves_native_pixels_until_codec_selection() {
+        use kuku_proto::VideoFrameCodec::{H264AnnexB, H264Yuv444Dual, HevcAnnexB};
+        for (w, h, legacy) in [
+            (5120, 2576, (4096, 2060)),
+            (5120, 2880, (4096, 2304)),
+            (5120, 1932, (4096, 1546)),
+            (2576, 4320, (2442, 4096)),
+            (4444, 2382, (4096, 2194)),
+        ] {
+            let (cw, ch) = compute_windows_capture_dims(w, h, 0);
+            assert_eq!((cw, ch), (w, h));
+            assert_eq!(compute_windows_encode_dims(cw, ch, 0, HevcAnnexB), (w, h));
+            let short = w.min(h);
+            assert_eq!(compute_windows_capture_dims(w, h, short), (w, h));
+            assert_eq!(compute_windows_encode_dims(cw, ch, short, HevcAnnexB), (w, h));
+            for avc in [H264AnnexB, H264Yuv444Dual] {
+                assert_eq!(compute_windows_encode_dims(cw, ch, 0, avc), legacy);
+            }
+        }
+        assert_eq!(compute_windows_capture_dims(5119, 2577, 0), (5118, 2576));
+    }
+
+    #[test]
+    fn windows_retina_honors_quality_and_resource_limits() {
+        use kuku_proto::VideoFrameCodec::HevcAnnexB;
+        for (w, h, limit) in [
+            (5120, 2576, 720), (5120, 1440, 1080), (5120, 2576, 2160),
+            (5120, 2880, 2400), (5120, 2882, 0), (5122, 2576, 0),
+            (7680, 4320, 0), (3840, 2160, 0), (4096, 0, 0), (u32::MAX, 1, 0),
+        ] {
+            let bounded = compute_scaled_even_dims(w, h, limit);
+            assert_eq!(compute_windows_capture_dims(w, h, limit), bounded);
+            assert_eq!(compute_windows_encode_dims(w, h, limit, HevcAnnexB), bounded);
+        }
+    }
 
     #[test]
     fn rgba_to_nv12_converts_luma_and_chroma_planes_cleanly() {

@@ -296,9 +296,24 @@ fn compile_macos_capture() {
         .expect("failed to invoke clang for macos_capture.m");
     assert!(status.success(), "clang failed compiling src/macos_capture.m");
 
+    let mut objects = Vec::new();
+    for module in ["macos_camera", "macos_stage_focus"] {
+        let source = format!("src/{module}.m");
+        println!("cargo:rerun-if-changed={source}");
+        let object = out_dir.join(format!("{module}.o"));
+        let status = Command::new("clang")
+            .args(["-fobjc-arc", "-O2", "-arch", arch, &min_macos_flag, "-c", &source, "-o"])
+            .arg(&object)
+            .status()
+            .expect("failed to invoke clang");
+        assert!(status.success(), "clang failed compiling {source}");
+        objects.push(object);
+    }
+    println!("cargo:rustc-link-lib=framework=AVFoundation");
     let ar_status = Command::new("ar")
         .args(["rcs"])
         .arg(&lib)
+        .args(&objects)
         .arg(&obj)
         .status()
         .expect("failed to invoke ar for libkuku_macos_capture.a");

@@ -1,5 +1,6 @@
 # Target & build artifacts
 /target
+/src-tauri/windows/camera/kuku_camera.dll
 **/target/
 /dist
 **/dist/

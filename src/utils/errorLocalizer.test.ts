@@ -177,6 +177,30 @@ describe("errorLocalizer RPC connection closed & virtual display failure details
     );
   });
 
+  it("distinguishes missing drivers from Windows console, PnP, startup and attachment failures", () => {
+    const cases = [
+      ["VIRTUAL_DISPLAY_IDD_MISSING: no Windows Virtual Display Driver installed", "IddMissing"],
+      ["VIRTUAL_DISPLAY_IDD_MISSING: no idle Windows virtual display output found after driver initialization", "Attach"],
+      ["VIRTUAL_DISPLAY_RDP_SESSION", "Console"],
+      ["VIRTUAL_DISPLAY_CONFIG_FAILED: VDDPATH write or readback failed", "Config"],
+      ["VIRTUAL_DISPLAY_CONSOLE_REQUIRED: ccd_error=5", "Console"],
+      ["VIRTUAL_DISPLAY_NO_OUTPUT: pipe_reachable=true", "NoOutput"],
+      ["VIRTUAL_DISPLAY_NO_MODES: mtt_adapter_count=1", "NoModes"],
+      ["VIRTUAL_DISPLAY_PROVISION_FAILED: VIRTUAL_DISPLAY_PIPE_TIMEOUT", "NotResponding"],
+      ["VIRTUAL_DISPLAY_ATTACH_FAILED", "Attach"],
+      ["VIRTUAL_DISPLAY_REBOOT_REQUIRED", "Reboot"],
+      ["VIRTUAL_DISPLAY_SWITCH_FAILED", "Switch"],
+      ["VIRTUAL_DISPLAY_SWITCH_UNAVAILABLE", "Switch"],
+    ] as const;
+    for (const [detail, key] of cases) {
+      assert.equal(localizeRemoteError(new Error(detail), mockT), "stage.errVirtualDisplay" + key);
+    }
+    assert.equal(
+      localizeRemoteError("VIRTUAL_DISPLAY_DEVICE_PROBLEM: pnp_problem=31 VIRTUAL_DISPLAY_PIPE_TIMEOUT", mockT),
+      mockT("stage.errVirtualDisplayDeviceProblem", { code: "31" })
+    );
+  });
+
   it("preserves non-empty descriptive detail on create_virtual_display_failed while hiding bare codes", () => {
     assert.equal(
       localizeRemoteError(

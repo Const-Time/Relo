@@ -1,20 +1,32 @@
-name: CI (Zero-Warning Gate)
+name: CI and desktop builds
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Run checks and build desktop test packages"
+        type: choice
+        required: true
+        default: desktop
+        options: [desktop, macos, windows, all]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ inputs.platforms }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  # Leave room for the native test binaries and the second macOS architecture.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
   KUKU_COMMUNITY_BUILD: "1"
 
 jobs:
@@ -29,20 +41,26 @@ jobs:
       run_linux_lite: ${{ steps.parse.outputs.run_linux_lite }}
       run_macos: ${{ steps.parse.outputs.run_macos }}
       run_windows: ${{ steps.parse.outputs.run_windows }}
+      desktop_builds: ${{ steps.parse.outputs.desktop_builds }}
     steps:
       - name: Parse [only:<targets>] from commit message
         id: parse
         env:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message || '' }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import os, re
+          import json, os, re
 
           event_name = os.environ.get("EVENT_NAME", "")
           msg = os.environ.get("HEAD_COMMIT_MSG", "")
           raw = "all"
-          if event_name == "push":
+          if event_name == "workflow_dispatch":
+              raw = os.environ["PLATFORMS"]
+              if raw == "desktop":
+                  raw = "macos,windows"
+          elif event_name == "push":
               m = re.search(r"\[only:([a-zA-Z0-9_,-]+)\]", msg)
               if m:
                   raw = m.group(1)
@@ -65,6 +83,14 @@ jobs:
           print("run_frontend=true")
           print(f"run_linux_android={linux_and_android_val}")
           print(f"run_windows={has('windows', 'windows-lite', 'lite', 'core', 'core-windows')}")
+          # PRs only run checks. Signed releases remain under release.yml.
+          builds = []
+          if event_name in ("push", "workflow_dispatch") and not is_release_push:
+              if has("macos", "macos-arm64") == "true":
+                  builds.append({"platform": "macos-arm64", "runner": "macos-latest"})
+              if has("windows") == "true":
+                  builds.append({"platform": "windows-x64", "runner": "windows-latest"})
+          print(f"desktop_builds={json.dumps(builds)}")
           if is_release_push:
               print("run_linux_lite=false")
               print("run_macos=false")
@@ -80,7 +106,7 @@ jobs:
     if: needs.gate.outputs.run_frontend == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Configure Git credentials for private sibling repos (if configured)
         env:
@@ -90,22 +116,82 @@ jobs:
             git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
           fi
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: 9
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
 
-      - name: Frontend i18n, plugin unit tests & Vite (Tauri + Web) build gate
+      - name: Frontend i18n, unit tests and Vite (Tauri + Web)
         run: |
           pnpm install --frozen-lockfile
           pnpm run i18n:check
-          node --experimental-strip-types --test src/plugins/*.test.ts src/utils/desktopUnlock.test.ts
+          node --experimental-strip-types --test 'src/**/*.test.ts' 'scripts/*.test.ts'
           node scripts/fetch-official-plugins.mjs --profile offline-full
           KUKU_BUNDLE_PROFILE=offline-full pnpm run build
           KUKU_BUNDLE_PROFILE=offline-full pnpm run build:web
+
+      - name: Share the tested frontend with both desktop builds
+        if: needs.gate.outputs.desktop_builds != '[]'
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-ui
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  desktop-build:
+    name: Test package (${{ matrix.platform }})
+    needs: [gate, frontend-gate]
+    if: needs.gate.outputs.desktop_builds != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.gate.outputs.desktop_builds) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.platform }}
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 9
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-ui
+          path: dist
+      - name: Build and verify community package
+        id: build
+        shell: bash
+        run: bash scripts/package-desktop-preview.sh "${{ matrix.platform }}"
+      - name: Upload test package
+        id: package
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.build.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Record download and checksum
+        shell: bash
+        env:
+          ARTIFACT_URL: ${{ steps.package.outputs.artifact-url }}
+          DIGEST: ${{ steps.package.outputs.artifact-digest }}
+        run: |
+          printf '[KuKu %s](%s) · %s · SHA-256 `%s`\n' \
+            "${{ matrix.platform }}" "$ARTIFACT_URL" "$GITHUB_SHA" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
   linux-and-android:
     name: Linux & Android 3-Flavor Clippy (-D warnings)
@@ -114,7 +200,7 @@ jobs:
     if: needs.gate.outputs.run_linux_android == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Configure Git credentials for private sibling repos (if configured)
         env:
@@ -131,11 +217,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: 9
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
 
@@ -183,13 +269,13 @@ jobs:
           cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-agent,community-build -- -D warnings
 
   macos-check:
-    name: macOS Apple Silicon & Intel x64 Clippy (-D warnings)
-    timeout-minutes: 40
+    name: macOS Apple Silicon & Intel x64 checks
+    timeout-minutes: 60
     needs: gate
     if: needs.gate.outputs.run_macos == 'true'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Configure Git credentials for private sibling repos (if configured)
         env:
           KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
@@ -202,10 +288,10 @@ jobs:
           components: clippy
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: 9
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
       - env:
@@ -216,6 +302,27 @@ jobs:
           KUKU_BUNDLE_PROFILE=offline-full pnpm run build
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --target x86_64-apple-darwin -p kuku-remote -p kuku-remote-backend -p kuku-remote-app -p kuku-remote-lite -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
+      - name: Test camera lifecycle and Retina sizing
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+        run: |
+          cargo test --locked -p kuku-remote-app --lib camera::
+          cargo test --locked -p kuku-remote --lib -- windows_retina camera:: apple_route_hints failed_direct_recovery
+          cargo test --locked -p kuku-remote-backend --lib -- windows_virtual_primary_keeps_qemu_console_reachable polling_live_meta_preserves_udp_cooldown
+      - name: Test fullscreen focus recovery without activating apps
+        run: |
+          clang -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=11.0 \
+            -framework AppKit -framework CoreGraphics backend/tests/macos_stage_focus.m \
+            -o target/mac-stage-focus-test
+          target/mac-stage-focus-test
+      - name: Test camera encoding without camera access
+        run: |
+          clang -fobjc-arc -Wall -Werror -mmacosx-version-min=12.3 \
+            -framework CoreMedia -framework Foundation -framework AVFoundation \
+            -framework VideoToolbox -framework CoreVideo backend/tests/macos_camera.m \
+            -o target/mac-camera-test
+          target/mac-camera-test 720 > /dev/null
+          target/mac-camera-test 1080 > /dev/null
       - name: macOS 11.0 Big Sur Compatibility Gate (kuku-remote-lite)
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -227,13 +334,13 @@ jobs:
           python3 scripts/check-macos-compat.py --max-minos 11.0 -v target-lite/x86_64-apple-darwin/debug/kuku-remote-lite
 
   windows-check:
-    name: Windows x64 MSVC Clippy (-D warnings)
-    timeout-minutes: 35
+    name: Windows x64 MSVC checks
+    timeout-minutes: 60
     needs: gate
     if: needs.gate.outputs.run_windows == 'true'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Configure Git credentials for private sibling repos (if configured)
         shell: bash
         env:
@@ -246,10 +353,10 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: 9
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
       - shell: bash
@@ -257,6 +364,11 @@ jobs:
           pnpm install --frozen-lockfile
           node scripts/fetch-official-plugins.mjs --profile offline-full
           KUKU_BUNDLE_PROFILE=offline-full pnpm run build
+          cargo clippy -p kuku-camera --all-targets -- -D warnings
+          cargo test -p kuku-camera --locked
+          cargo test --locked -p kuku-remote --lib -- windows_retina camera::
+          cargo test --locked -p kuku-remote-backend --lib -- camera_uplink:: win_vdd::output:: d3d11_mapped_ windows_virtual_primary_keeps_qemu_console_reachable
+          node scripts/build-windows-camera.mjs
           cargo clippy -p kuku-remote -p kuku-remote-backend -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli -p kuku-remote-app -p kuku-remote-lite --all-targets -- -D warnings
 
   linux-lite-glibc228:
@@ -274,7 +386,7 @@ jobs:
             runs_on: ubuntu-24.04-arm
     runs-on: ${{ matrix.runs_on }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Configure Git credentials for private sibling repos (if configured)
         env:

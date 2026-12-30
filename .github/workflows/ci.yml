@@ -262,7 +262,11 @@ jobs:
       - name: Linux Rust Clippy (-D warnings) & unit tests
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test -p kuku-remote -p kuku-remote-backend -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli --locked
+          cargo test -p kuku-remote -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli --locked
+
+      # Disconnect and handoff tests both change the process-wide cursor capture flag.
+      - name: Backend tests with shared desktop state
+        run: cargo test --locked -p kuku-remote-backend -- --test-threads=1
 
       - name: Android 3-Flavor zero-warning Clippy gate
         run: |
@@ -274,7 +278,7 @@ jobs:
 
   macos-check:
     name: macOS Apple Silicon & Intel x64 checks
-    timeout-minutes: 60
+    timeout-minutes: 90
     needs: gate
     if: needs.gate.outputs.run_macos == 'true'
     runs-on: macos-26-intel

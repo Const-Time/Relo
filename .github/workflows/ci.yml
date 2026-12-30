@@ -87,7 +87,8 @@ jobs:
           builds = []
           if event_name in ("push", "workflow_dispatch") and not is_release_push:
               if has("macos", "macos-arm64") == "true":
-                  builds.append({"platform": "macos-arm64", "runner": "macos-latest"})
+                  # Keep the Apple Silicon target independent of hosted ARM runner availability.
+                  builds.append({"platform": "macos-arm64", "runner": "macos-26-intel"})
               if has("windows") == "true":
                   builds.append({"platform": "windows-x64", "runner": "windows-latest"})
           print(f"desktop_builds={json.dumps(builds)}")
@@ -157,6 +158,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install the Apple Silicon target
+        if: matrix.platform == 'macos-arm64'
+        run: rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           key: desktop-${{ matrix.platform }}
@@ -273,7 +277,10 @@ jobs:
     timeout-minutes: 60
     needs: gate
     if: needs.gate.outputs.run_macos == 'true'
-    runs-on: macos-latest
+    runs-on: macos-26-intel
+    env:
+      # Run native tests on Intel and check the same ARM64 target as the app bundle.
+      CROSS_TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v6
       - name: Configure Git credentials for private sibling repos (if configured)
@@ -301,7 +308,7 @@ jobs:
           node scripts/fetch-official-plugins.mjs --profile offline-full
           KUKU_BUNDLE_PROFILE=offline-full pnpm run build
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --target x86_64-apple-darwin -p kuku-remote -p kuku-remote-backend -p kuku-remote-app -p kuku-remote-lite -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
+          cargo clippy --target "$CROSS_TARGET" -p kuku-remote -p kuku-remote-backend -p kuku-remote-app -p kuku-remote-lite -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
       - name: Test camera lifecycle and Retina sizing
         env:
           MACOSX_DEPLOYMENT_TARGET: "12.3"
@@ -330,8 +337,8 @@ jobs:
         run: |
           cargo build -p kuku-remote-lite
           python3 scripts/check-macos-compat.py --max-minos 11.0 -v target-lite/debug/kuku-remote-lite
-          cargo build --target x86_64-apple-darwin -p kuku-remote-lite
-          python3 scripts/check-macos-compat.py --max-minos 11.0 -v target-lite/x86_64-apple-darwin/debug/kuku-remote-lite
+          cargo build --target "$CROSS_TARGET" -p kuku-remote-lite
+          python3 scripts/check-macos-compat.py --max-minos 11.0 -v "target-lite/$CROSS_TARGET/debug/kuku-remote-lite"
 
   windows-check:
     name: Windows x64 MSVC checks

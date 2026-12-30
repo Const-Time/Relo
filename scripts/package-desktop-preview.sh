@@ -24,7 +24,11 @@ case "$platform" in
     test "$(plutil -extract 'com\.apple\.security\.device\.camera' raw "$out/entitlements.plist")" = true
     test "$(plutil -extract NSCameraUseContinuityCameraDeviceType raw "$app/Contents/Info.plist")" = true
     plutil -extract NSCameraUsageDescription raw "$app/Contents/Info.plist" >/dev/null
-    lipo -verify_arch arm64 "$binary"
+    archs="$(lipo -archs "$binary")"
+    if [[ "$archs" != arm64 ]]; then
+      echo "Expected an arm64 Mac app, got '$archs' in $binary" >&2
+      exit 1
+    fi
     package="$out/KuKu-macOS-arm64-$revision.zip"
     ditto -c -k --sequesterRsrc --keepParent "$app" "$package"
     unzip -tq "$package"

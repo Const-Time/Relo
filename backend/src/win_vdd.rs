@@ -4745,10 +4745,9 @@ mod tests {
                     .expect("bundled MttVDD archive must pass SHA-256 and ZIP extraction");
                 let inf = std::fs::read(dir.join("MttVDD.inf")).unwrap();
                 assert!(inf.starts_with(&[0xff, 0xfe]), "expected UTF-16LE INF");
-                let units: Vec<_> = inf[2..]
-                    .chunks_exact(2)
-                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                    .collect();
+                let (words, remainder) = inf[2..].as_chunks::<2>();
+                assert!(remainder.is_empty(), "truncated UTF-16LE INF");
+                let units: Vec<_> = words.iter().copied().map(u16::from_le_bytes).collect();
                 let inf = String::from_utf16(&units).unwrap();
                 let version = inf
                     .lines()

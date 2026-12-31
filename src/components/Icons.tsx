@@ -2,6 +2,9 @@ import { useId } from "react";
 
 export function KukuLogo({ size = 28 }: { size?: number }) {
   const uid = useId().replace(/:/g, "");
+  if (import.meta.env.VITE_RELO_DESKTOP === "1") {
+    return <img width={size} height={size} src="/icon.svg" alt="" aria-hidden="true" />;
+  }
   const bgId = `kr_bg_${uid}`;
   const boltId = `kr_bolt_${uid}`;
   return (

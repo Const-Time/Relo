@@ -2,6 +2,16 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [desktop-v0.1.9.053] - 2026-12-31
+
+### Relo · Windows x64 · macOS Apple Silicon
+
+- 首个 Relo 桌面社区版使用独立的应用标识、图标、系统服务和摄像头注册项。Windows 应用中的共享摄像头名称为「Relo Camera」。
+- Windows 和 Mac 控制端连接 Windows 实体屏时，都可以在「自适应」下开启「Retina 自动适配」，无需安装虚拟屏驱动。实体屏按本次连接单独开启，仅选用显示器支持的分辨率和系统缩放档位，关闭开关时恢复原设置。
+- 各显示器独立记忆本次选择。启用「虚拟显示器」偏好时，不会调整实体屏。高分辨率下优先保留原生画面，设备不支持时回退到兼容档位。
+- Windows and macOS controllers can now fit a physical Windows display to the session window without a virtual monitor. Turn on Retina auto-fit for the current session to use supported resolutions and DPI steps. Turn it off to restore the previous settings.
+- Physical and virtual display choices stay separate. Virtual-only mode leaves physical monitors untouched.
+
 ## [v0.1.9.052] - 2026-12-28
 
 > **Harden Windows virtual display driver downloader pure-Rust TLS & solidify 111 anti-regression guards & Fix Win10 MttVDD 24.12.24 zero-mode recovery, legacy Intel QSV blur, WinService RDP bridge & auth error frame, add macOS AC-only keep-awake (#122) & real GitHub README contributors** · 加固 Windows 虚拟屏驱动下载纯 Rust TLS 链路并固化 111 项防复发回归门禁、修复 Win10 虚拟屏 24.12.24 零模式恢复、老 Intel QSV 画质模糊、Win 服务 RDP 桥接与错误帧，新增 Mac 仅接电源防休眠 (#122) 及重构真实开源 README 贡献墙

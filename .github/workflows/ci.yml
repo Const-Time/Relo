@@ -11,7 +11,7 @@ on:
         type: choice
         required: true
         default: desktop
-        options: [desktop, macos, windows, all]
+        options: [desktop, relo, macos, windows, all]
 
 permissions:
   contents: read
@@ -28,6 +28,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
   KUKU_COMMUNITY_BUILD: "1"
+  # The opt-in Relo profile keeps ordinary upstream and PR builds unchanged.
+  VITE_RELO_DESKTOP: ${{ (inputs.platforms == 'relo' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[relo]'))) && '1' || '0' }}
 
 jobs:
   gate:
@@ -58,7 +60,7 @@ jobs:
           raw = "all"
           if event_name == "workflow_dispatch":
               raw = os.environ["PLATFORMS"]
-              if raw == "desktop":
+              if raw in ("desktop", "relo"):
                   raw = "macos,windows"
           elif event_name == "push":
               m = re.search(r"\[only:([a-zA-Z0-9_,-]+)\]", msg)
@@ -128,6 +130,7 @@ jobs:
       - name: Frontend i18n, unit tests and Vite (Tauri + Web)
         run: |
           pnpm install --frozen-lockfile
+          if [[ "$VITE_RELO_DESKTOP" == "1" ]]; then node ci/relo/prepare.mjs; fi
           pnpm run i18n:check
           node --experimental-strip-types --test 'src/**/*.test.ts' 'scripts/*.test.ts'
           node scripts/fetch-official-plugins.mjs --profile offline-full
@@ -172,6 +175,9 @@ jobs:
           node-version: "22"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Prepare Relo desktop identity
+        if: env.VITE_RELO_DESKTOP == '1'
+        run: node ci/relo/prepare.mjs
       - uses: actions/download-artifact@v8
         with:
           name: desktop-ui
@@ -194,8 +200,9 @@ jobs:
           ARTIFACT_URL: ${{ steps.package.outputs.artifact-url }}
           DIGEST: ${{ steps.package.outputs.artifact-digest }}
         run: |
-          printf '[KuKu %s](%s) · %s · SHA-256 `%s`\n' \
-            "${{ matrix.platform }}" "$ARTIFACT_URL" "$GITHUB_SHA" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          product="$(node -p 'require("./src-tauri/tauri.conf.json").productName')"
+          printf '[%s %s](%s) · %s · SHA-256 `%s`\n' \
+            "$product" "${{ matrix.platform }}" "$ARTIFACT_URL" "$GITHUB_SHA" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
   linux-and-android:
     name: Linux & Android 3-Flavor Clippy (-D warnings)
@@ -309,6 +316,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "12.3"
         run: |
           pnpm install --frozen-lockfile
+          if [[ "$VITE_RELO_DESKTOP" == "1" ]]; then node ci/relo/prepare.mjs; fi
           node scripts/fetch-official-plugins.mjs --profile offline-full
           KUKU_BUNDLE_PROFILE=offline-full pnpm run build
           cargo clippy --workspace --all-targets -- -D warnings
@@ -373,6 +381,7 @@ jobs:
       - shell: bash
         run: |
           pnpm install --frozen-lockfile
+          if [[ "$VITE_RELO_DESKTOP" == "1" ]]; then node ci/relo/prepare.mjs; fi
           node scripts/fetch-official-plugins.mjs --profile offline-full
           KUKU_BUNDLE_PROFILE=offline-full pnpm run build
           cargo clippy -p kuku-camera --all-targets -- -D warnings

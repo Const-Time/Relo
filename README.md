@@ -1,11 +1,20 @@
-# KuKu Remote (`kuku-remote`)
+# <img src="./ci/relo/icon.svg" alt="" width="42" align="center" /> Relo
 
-[![CI](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml)
-[![Release](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)
+[![CI](https://github.com/Const-Time/Relo/actions/workflows/ci.yml/badge.svg)](https://github.com/Const-Time/Relo/actions/workflows/ci.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/Const-Time/Relo?include_prereleases)](https://github.com/Const-Time/Relo/releases)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
 **English** | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Русский](./README.ru.md) | [Deutsch](./README.de.md) | [Français](./README.fr.md) | [Español](./README.es.md) | [Português (Brasil)](./README.pt-BR.md)
+
+Relo (Remote + Local) is a community fork of [KuKu Remote](https://github.com/kukuvm/kuku-remote) for Windows x64 and Apple Silicon Macs. Connect to a Windows PC and turn on **Retina auto-fit** to match its physical display to your window. No virtual display driver is required.
+
+**[Download Relo](https://github.com/Const-Time/Relo/releases)** · [Changes](./CHANGELOG.md) · [Build the desktop packages](./ci/relo/README.md)
+
+The Windows installer is unsigned. The Mac app is signed ad hoc. Verify the download against the release's `SHA256SUMS.txt`.
+
+## Upstream project reference
+
+The documentation below describes the original KuKu Remote project. Its downloads, signing certificates and screenshots belong to the upstream project.
 
 [Website](https://remote.kukuvm.com) | [China Mirror](https://yc.kukuvm.com) | [Web Controller](https://web-remote.kukuvm.com) | [Self-Hosted Relay (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [Security](./SECURITY.md)
 

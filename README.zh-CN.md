@@ -1,11 +1,20 @@
-# KuKu 远程 (`kuku-remote`) — 开源端到端加密的全平台低延迟远控
+# <img src="./ci/relo/icon.svg" alt="" width="42" align="center" /> Relo
 
-[![CI](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/ci.yml)
-[![Release](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml/badge.svg)](https://github.com/kukuvm/kuku-remote/actions/workflows/release.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)
+[![CI](https://github.com/Const-Time/Relo/actions/workflows/ci.yml/badge.svg)](https://github.com/Const-Time/Relo/actions/workflows/ci.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/Const-Time/Relo?include_prereleases)](https://github.com/Const-Time/Relo/releases)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文** | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Русский](./README.ru.md) | [Deutsch](./README.de.md) | [Français](./README.fr.md) | [Español](./README.es.md) | [Português (Brasil)](./README.pt-BR.md)
+
+Relo 取自 Remote 和 Local，希望远程操作用起来像在本机。这是基于 [KuKu 远程](https://github.com/kukuvm/kuku-remote) 的独立社区版本，提供 Windows x64 和 Apple Silicon Mac 客户端。连接 Windows 实体屏后，打开「Retina 自动适配」即可让分辨率和缩放跟随窗口变化，无需虚拟屏驱动。
+
+**[下载 Relo](https://github.com/Const-Time/Relo/releases)** · [更新记录](./CHANGELOG.md) · [构建桌面版](./ci/relo/README.md)
+
+Windows 安装包未签名，Mac 应用使用临时签名。可用发布页中的 `SHA256SUMS.txt` 核对下载文件。
+
+## 上游项目资料
+
+以下文档介绍原版 KuKu 远程，其中的下载入口、签名证书和截图均来自上游项目。
 
 [国内官网 (`yc.kukuvm.com`)](https://yc.kukuvm.com) | [国际官网](https://remote.kukuvm.com) | [网页版主控](https://web-remote.kukuvm.com) | [开源自建中继 (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [安全架构与签名验真](./SECURITY.md)
 

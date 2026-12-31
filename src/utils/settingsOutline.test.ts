@@ -277,7 +277,9 @@ void describe("Clean Core 4-tab settings outline", () => {
     const source = fs.default.readFileSync(srcPath, "utf8");
     const helperIdx = source.indexOf("const renderWindowsServiceBridgeRow");
     assert.ok(helperIdx >= 0, "missing renderWindowsServiceBridgeRow helper");
-    const helperBlock = source.slice(helperIdx, helperIdx + 2600);
+    const helperEnd = source.indexOf("\n  };", helperIdx);
+    assert.ok(helperEnd > helperIdx, "missing end of renderWindowsServiceBridgeRow");
+    const helperBlock = source.slice(helperIdx, helperEnd);
     assert.ok(helperBlock.includes("isWinDesktop || !winPrelogin?.supported"));
     assert.ok(helperBlock.includes('t("kuku.winServiceBridgeTitle")'));
     assert.ok(helperBlock.includes("installWindowsPreloginService()"));

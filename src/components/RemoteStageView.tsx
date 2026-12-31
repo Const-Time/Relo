@@ -27,9 +27,8 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
-import { capturePointerSafe, isIosClient, isWebControllerRuntime, remoteApi } from "../api/remote";
-import { isLocalMacClient } from "../utils/hidKeyMap";
-import { isWindowsVirtualScreen } from "../utils/windowsRetina";
+import { capturePointerSafe, isIosClient, remoteApi } from "../api/remote";
+import type { WindowsScreenKind } from "../utils/windowsRetina";
 import { useWindowsRetina } from "./useWindowsRetina";
 import { resolveStreamQualityWire } from "../types/remote";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
@@ -200,6 +199,7 @@ function formatTransferBytes(bytes: number): string {
 interface RemoteStageViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile?: boolean;
+  retinaDisplay?: WindowsScreenKind | null;
   account: AccountSessionView | null;
   cloudEnabled?: boolean;
   singleWindowMode?: boolean;
@@ -2179,14 +2179,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   savedResPoliciesRef.current = savedResPolicies;
   const activeSavedSystemScaleRef = useRef(activeSavedSystemScale);
   activeSavedSystemScaleRef.current = activeSavedSystemScale;
-  const retinaEligible = Boolean(
-    !isMobile && !isIosClient() && isLocalMacClient() && !isWebControllerRuntime() &&
-    activeHost && activeTarget && isWindowsVirtualScreen(activeTarget)
-  );
+  const retinaDisplay = !isMobile && activeHost && activeTarget ? props.retinaDisplay ?? null : null;
   const retina = useWindowsRetina({
     hostId: activeHost?.host_id ?? "",
     targetId: activeTarget?.id ?? "",
-    eligible: retinaEligible,
+    display: retinaDisplay,
     adaptive: stageViewportState.scaleMode === "adaptive",
     connected: Boolean(activeHost?.connected),
     suspended: Boolean(
@@ -2216,7 +2213,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onFailure: (error) => onShowToastRef.current?.(localizeRemoteError(error, tRef.current)),
   });
   const changeRetinaMode = (enabled: boolean, restore = true, temporary = false) => {
-    if (!retinaEligible) return;
+    if (!retinaDisplay) return;
     const key = activeDesktopTargetKey;
     appliedConnEpochRef.current = `${key}::${streamReconnectNonce}`;
     autoHiDpiProbedRef.current.add(key);
@@ -2225,7 +2222,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     retina.setEnabled(enabled, restore, temporary);
     if (enabled) {
       onResetViewport?.();
-      if (stageViewportState.scaleMode !== "adaptive") onChangeStageScaleMode?.("adaptive");
+      if (stageViewportState.scaleMode !== "adaptive") {
+        onChangeStageScaleMode?.("adaptive", { transient: retinaDisplay === "physical" });
+      }
     }
   };
   const activeTargetResolutionRef = useRef(activeTarget?.resolution ?? null);
@@ -2869,6 +2868,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     opts?: { fromPolicyScope?: boolean }
   ) => {
     if (!activeDesktopSessionKey) return;
+    if (!enabled && retina.enabled && retinaDisplay === "physical") {
+      changeRetinaMode(false, true);
+      return;
+    }
     const guardKey = activeDesktopTargetKey || activeDesktopSessionKey;
     if (!opts?.fromPolicyScope && activeDesktopTargetKey) {
       sessionMatchedMobileRef.current = false;
@@ -5218,7 +5221,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onChangeAutoUnlock={onChangeAutoUnlock}
           onTriggerAutoUnlockNow={onTriggerAutoUnlockNow}
           fitWindowResolution={fitWindowResolution}
-          retina={retinaEligible && !viewOnlyMode ? {
+          retina={retinaDisplay && !viewOnlyMode ? {
             enabled: retina.enabled,
             limited: retina.limited,
             pixelPercent: retina.pixelPercent,

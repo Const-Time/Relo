@@ -1225,6 +1225,7 @@
     "fitWindowResToggleLabel": "Ajustar resolução à janela (1:1)",
     "retinaFit": "Ajuste Retina",
     "retinaFitHint": "Ajusta a tela virtual e a escala do Windows à janela, até 5K.",
+    "retinaPhysicalHint": "Ajusta a resolução e a escala do Windows à janela com os modos aceitos pelo monitor físico. Desative para restaurar.",
     "retinaPixelRatio": "O vídeo tem cerca de {percent}% dos pixels necessários em cada eixo da janela.",
     "retinaNativeHint": "Acima de 4K, a resolução nativa tem prioridade. Sua preferência de 4:4:4 volta a valer em 4K ou menos.",
     "retinaFitLimited": "Ajustado aos limites do dispositivo e da qualidade.",

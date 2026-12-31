@@ -1225,6 +1225,7 @@
     "fitWindowResToggleLabel": "ウィンドウ解像度に一致 (1:1)",
     "retinaFit": "Retina 自動調整",
     "retinaFitHint": "ウィンドウに合わせて仮想画面の解像度と Windows の拡大率を調整します（最大 5K）。",
+    "retinaPhysicalHint": "物理モニターが対応する解像度と Windows の拡大率をウィンドウに合わせます。オフにすると元に戻ります。",
     "retinaPixelRatio": "映像の各辺のピクセル数はウィンドウに必要な数の約 {percent}% です。",
     "retinaNativeHint": "4K を超えるとネイティブ解像度が優先されます。4K 以下に戻すと元の 4:4:4 設定が適用されます。",
     "retinaFitLimited": "デバイスと画質の上限に合わせて調整しました。",

@@ -2,9 +2,10 @@ import type { RemoteDisplayModesView } from "../types/remote";
 import type { SavedDisplayResolutionPolicy } from "./displayResolutionPolicy";
 import { computeStageViewportMetrics } from "./stageViewportEngine.ts";
 import {
-  applyRetinaMode, createResizeQueue, isWindowsVirtualScreen, largerThan4k,
+  applyRetinaMode, createResizeQueue, largerThan4k, physicalRetinaMode,
   planRetinaMode, retinaDefault, retinaScale, shouldUseRetinaText,
-  retinaPixelPercent, retinaFrameMatches,
+  retinaPixelPercent, retinaFrameMatches, retinaDisplayForController, retinaTargetKey,
+  restoreRetinaMode, windowsDriver, windowsScreenKind,
   type RetinaMode, type RetinaDisplayDriver,
 } from "./windowsRetina.ts";
 
@@ -16,6 +17,7 @@ const assert: {
   equal(actual: unknown, expected: unknown): void;
   deepEqual(actual: unknown, expected: unknown): void;
   ok(value: unknown): asserts value;
+  rejects(promise: Promise<unknown>, pattern: RegExp): Promise<void>;
 } = (await import("node:assert/strict" as string)).default;
 
 const screen = { width: 2560, height: 1440, dpr: 2 };
@@ -25,6 +27,84 @@ const policy: SavedDisplayResolutionPolicy = {
   scope: "on_connect", kind: "fixed", width: 3840, height: 2160,
   hiDpi: true, updatedAtMs: 1,
 };
+
+const physical = { maxShortEdge: null, compatibility: false };
+const monitor: RemoteDisplayModesView = {
+  target_id: "display-0",
+  current: [1920, 1080], original: [1920, 1080], current_scale_percent: 100,
+  scale_options: [100, 125, 150, 175, 200], supports_hi_dpi: true,
+  modes: [[1280, 720], [1600, 900], [1920, 1080], [2560, 1440], [3840, 2160]]
+    .map(([width, height]) => ({ width, height })),
+};
+
+describe("Windows monitor fit on desktop controllers", () => {
+  const controller = { platform: "windows", mobile: false, web: false, fitTarget: "physical" } as const;
+  const target = (is_virtual: boolean) => ({
+    id: "display-0", capabilities: { node_kind: "windows_desktop", desktop: { is_virtual } },
+  });
+  it("supports Mac and Windows desktop controllers without requiring a virtual display", () => {
+    for (const platform of ["windows", "Win32", "Win64", "macos", "MacIntel"]) {
+      const local = { ...controller, platform };
+      assert.equal(retinaDisplayForController(target(false), local), "physical");
+      assert.equal(retinaDisplayForController(target(true), local), "virtual");
+      assert.equal(retinaDisplayForController(target(false), { ...local, web: true }), null);
+      assert.equal(retinaDisplayForController(target(true), { ...local, mobile: true }), null);
+    }
+    for (const platform of ["linux", "ios", "android", "web"]) {
+      assert.equal(retinaDisplayForController(target(false), { ...controller, platform }), null);
+    }
+  });
+
+  it("respects virtual-only settings and isolates a reused display index", () => {
+    const local = { ...controller, fitTarget: "virtual_experimental" } as const;
+    assert.equal(retinaDisplayForController(target(false), local), null);
+    assert.equal(retinaDisplayForController(target(true), local), "virtual");
+    const id = "pc::display-0";
+    assert.equal(retinaTargetKey(id, "virtual"), id);
+    assert.ok(retinaTargetKey(id, "physical") !== retinaTargetKey(id, "virtual"));
+  });
+
+  it("uses Windows fractional scaling and keeps DPI proportional on a 4K physical monitor", () => {
+    for (const dpr of [1, 1.25, 1.5, 1.75, 2]) {
+      const view = { width: 1920 / dpr, height: 1080 / dpr, dpr };
+      const planned = planRetinaMode(view)!;
+      assert.deepEqual(physicalRetinaMode(view, monitor, planned, physical),
+        { width: 1920, height: 1080, scale: dpr * 100 });
+      assert.equal(retinaDefault(view, null, null), dpr > 1);
+    }
+    assert.deepEqual(physicalRetinaMode(screen, monitor, native, physical), compatible);
+    const fiveK = { ...monitor, modes: [...monitor.modes, native] };
+    assert.deepEqual(physicalRetinaMode(screen, fiveK, native, physical), native);
+    assert.deepEqual(physicalRetinaMode(screen, fiveK, native, { ...physical, compatibility: true }), compatible);
+    assert.deepEqual(physicalRetinaMode(screen, fiveK, native, { ...physical, maxShortEdge: 1080 }),
+      { width: 1920, height: 1080, scale: 100 });
+  });
+
+  it("fits real modes across toolbar changes without rotating the host or inventing a timing", () => {
+    const view = { width: 1536, height: 808, dpr: 1.25 };
+    assert.deepEqual(physicalRetinaMode(view, monitor, planRetinaMode(view)!, physical),
+      { width: 1920, height: 1080, scale: 125 });
+    const portrait = { width: 1080, height: 1920 };
+    const tall = { width: 720, height: 1280, dpr: 1.5 };
+    const rotated: RemoteDisplayModesView = {
+      ...monitor, current: [1080, 1920], original: [1080, 1920],
+      modes: [...monitor.modes, portrait, { width: 0, height: 1 }],
+    };
+    assert.deepEqual(physicalRetinaMode(tall, rotated, planRetinaMode(tall)!, physical),
+      { ...portrait, scale: 150 });
+    // Fitting the upright output into 1440 logical pixels gives 1920/1440,
+    // nearest to the 125% Windows step.
+    assert.deepEqual(physicalRetinaMode(screen, rotated, native, physical), { ...portrait, scale: 125 });
+    for (const dpr of [1, 1.25, 1.5, 2]) {
+      for (let width = 560; width <= 3100; width += 79) {
+        const viewport = { width, height: Math.round(width * 0.65), dpr };
+        const m = physicalRetinaMode(viewport, monitor, planRetinaMode(viewport)!, physical);
+        assert.ok(monitor.modes.some((mode) => mode.width === m.width && mode.height === m.height));
+        assert.ok(m.scale && monitor.scale_options?.includes(m.scale));
+      }
+    }
+  });
+});
 
 describe("Windows virtual desktop Retina policy", () => {
   it("distinguishes actual 5K reception from 4096 encoding and the 4K fallback", () => {
@@ -50,14 +130,17 @@ describe("Windows virtual desktop Retina policy", () => {
     assert.equal(retinaPixelPercent(screen, received(5120, 2880), key), 100);
   });
 
-  it("excludes the QEMU console, other platforms and multi-monitor composites", () => {
+  it("keeps the QEMU console off the virtual path and excludes other platforms and composites", () => {
     const screen = (id: string, managed: boolean, node_kind = "windows_desktop") =>
-      isWindowsVirtualScreen({ id, capabilities: { node_kind, desktop: { is_virtual: managed } } });
-    assert.equal(screen("display-0", true), true);
-    assert.equal(screen("display-1", false), false);
-    assert.equal(screen("display-0", true, "mac_os_desktop"), false);
-    assert.equal(screen("desktop-all", true), false);
-    assert.equal(screen("display-2-stale", true), false);
+      windowsScreenKind({ id, capabilities: { node_kind, desktop: { is_virtual: managed } } });
+    assert.equal(screen("display-0", true), "virtual");
+    assert.equal(screen("display-1", false), "physical");
+    assert.equal(screen("display-0", true, "mac_os_desktop"), null);
+    assert.equal(screen("display-0", false, "linux_desktop"), null);
+    assert.equal(screen("desktop-all", true), null);
+    assert.equal(screen("all", false), null);
+    assert.equal(screen("display-2-stale", true), null);
+    assert.equal(windowsScreenKind({ id: "display-0", capabilities: { node_kind: "windows_desktop" } }), null);
   });
 
   it("upgrades equivalent 4K/150% and existing window-fit workspaces only", () => {
@@ -169,6 +252,136 @@ function fakeDriver(
   };
   return { driver, writes };
 }
+
+describe("Physical display changes and restoration", () => {
+  it("selects an advertised resolution, corrects DPI once and restores through the Windows reset", async () => {
+    let state = { ...monitor, scale_options: [100, 125] };
+    const writes: unknown[][] = [];
+    const api: Parameters<typeof windowsDriver>[0] = {
+      async listRemoteDisplayModes() { return state; },
+      async refreshHostTargets() {
+        return [{ id: "display-0", status: "online",
+          capabilities: { node_kind: "windows_desktop", desktop: { is_virtual: false } } }];
+      },
+      async setRemoteDisplayResolution(...args) {
+        writes.push(args);
+        const [, , w, h, , , scale] = args;
+        state = { ...state, current: w && h ? [w, h] : monitor.original,
+          current_scale_percent: scale ?? 100, scale_options: [100, 125, 150, 200] };
+        return "ok";
+      },
+    };
+    const current = () => true;
+    const driver = windowsDriver(api, "pc", "display-0", "physical", current, { current: Promise.resolve() });
+    const saved: RetinaMode[] = [];
+    const run = () => applyRetinaMode(driver, screen, native, current, m => saved.push(m), physical);
+    assert.deepEqual(await run(), compatible);
+    assert.deepEqual(await run(), compatible);
+    assert.deepEqual(saved, [{ width: 1920, height: 1080, scale: 100 }]);
+    await restoreRetinaMode(driver, "physical", saved[0], current);
+    assert.deepEqual(writes, [
+      ["pc", "display-0", 3840, 2160, true, false, 125],
+      ["pc", "display-0", 3840, 2160, true, false, 150],
+      ["pc", "display-0", 0, 0, null, false, null],
+    ]);
+    assert.deepEqual(state.current, monitor.original);
+    assert.equal(state.current_scale_percent, 100);
+  });
+
+  it("does not write invented DPI steps or unsupported sizes on locked displays", async () => {
+    const writes: RetinaMode[] = [];
+    for (const patch of [
+      { supports_hi_dpi: false }, { scale_options: [] }, { scale_options: [0, 250] },
+      { scale_options: undefined }, { current_scale_percent: null },
+    ]) {
+      const driver: RetinaDisplayDriver = {
+        read: async () => ({ ...monitor, modes: [], ...patch }),
+        write: async (m) => { writes.push(m); },
+      };
+      await applyRetinaMode(driver, screen, native, () => true, () => assert.ok(false), physical);
+    }
+    assert.deepEqual(writes, []);
+    const driver: RetinaDisplayDriver = {
+      read: async () => ({ ...monitor, supports_hi_dpi: false }),
+      write: async (m) => { writes.push(m); },
+    };
+    await applyRetinaMode(driver, screen, native, () => true, () => {}, physical);
+    assert.deepEqual(writes, [{ ...compatible, scale: null }]);
+  });
+
+  it("restores a prior temporary mode or scale, never a removed mode", async () => {
+    const writes: RetinaMode[] = [];
+    const driver: RetinaDisplayDriver = {
+      read: async () => monitor,
+      write: async (m) => { writes.push(m); },
+    };
+    const reset = (mode: RetinaMode) => restoreRetinaMode(driver, "physical", mode, () => true);
+    const dpiOnly = { width: 1920, height: 1080, scale: 125 };
+    await reset(compatible);
+    await reset(dpiOnly);
+    await reset({ ...dpiOnly, scale: 100 });
+    await assert.rejects(reset(native), /HIDPI_MODE_UNAVAILABLE/);
+    assert.deepEqual(writes, [compatible, dpiOnly]);
+  });
+
+  it("waits for an in-flight temporary resolution switch before restoring the monitor", async () => {
+    const pending = { current: Promise.resolve() };
+    const writes: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let state = monitor;
+    const api: Parameters<typeof windowsDriver>[0] = {
+      async listRemoteDisplayModes() { return state; },
+      async refreshHostTargets() {
+        return [{ id: "display-0", status: "running",
+          capabilities: { node_kind: "windows_desktop", desktop: { is_virtual: false } } }];
+      },
+      async setRemoteDisplayResolution(_host, _id, w, h) {
+        writes.push(w);
+        await gate;
+        state = w ? { ...monitor, current: [w, h] } : monitor;
+        return "ok";
+      },
+    };
+    const driver = () => windowsDriver(api, "pc", "display-0", "physical", () => true, pending);
+    const resize = driver().write(compatible);
+    const restore = restoreRetinaMode(driver(), "physical",
+      { width: 1920, height: 1080, scale: 100 }, () => true);
+    release();
+    await Promise.all([resize, restore]);
+    assert.deepEqual(writes, [3840, 0]);
+    assert.deepEqual(state.current, monitor.original);
+  });
+
+  it("stops a stale read, mismatched target or changed monitor type before writing", async () => {
+    let live = true, managed = false, status = "online";
+    let info = monitor;
+    const api: Parameters<typeof windowsDriver>[0] = {
+      async listRemoteDisplayModes() { return info; },
+      async refreshHostTargets() {
+        return [{ id: "display-0", status,
+          capabilities: { node_kind: "windows_desktop", desktop: { is_virtual: managed } } }];
+      },
+      async setRemoteDisplayResolution() { assert.ok(false); return ""; },
+    };
+    const pending = { current: Promise.resolve() };
+    const real = windowsDriver(api, "pc", "display-0", "physical", () => live, pending);
+    const virtual = windowsDriver(api, "pc", "display-0", "virtual", () => live, pending);
+    await assert.rejects(virtual.write(native), /VIRTUAL_DISPLAY_NO_OUTPUT/);
+    managed = true;
+    await assert.rejects(real.write(compatible), /HIDPI_MODE_UNAVAILABLE/);
+    managed = false;
+    status = "stopped";
+    await assert.rejects(real.write(compatible), /HIDPI_MODE_UNAVAILABLE/);
+    info = { ...monitor, target_id: "display-1" };
+    await assert.rejects(real.read(), /HIDPI_MODE_UNAVAILABLE/);
+    status = "online";
+    info = monitor;
+    const task = applyRetinaMode(real, screen, native, () => live, () => assert.ok(false), physical);
+    live = false;
+    assert.equal(await task, null);
+  });
+});
 
 describe("Retina display mode changes", () => {
   it("does not reapply an already matching mode", async () => {

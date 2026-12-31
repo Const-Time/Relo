@@ -1224,6 +1224,7 @@
     "fitWindowResToggleLabel": "Fit Window Resolution (1:1)",
     "retinaFit": "Fit to Retina",
     "retinaFitHint": "Match the virtual display and Windows scaling to this window, up to 5K.",
+    "retinaPhysicalHint": "Temporarily fit this physical display to the window using supported resolutions and Windows scaling. Turn off to restore.",
     "retinaPixelRatio": "The video has about {percent}% of the pixels needed along each edge of this window.",
     "retinaNativeHint": "Above 4K, native resolution takes priority. Your 4:4:4 setting resumes at 4K or below.",
     "retinaFitLimited": "Adjusted to the device and quality limits.",

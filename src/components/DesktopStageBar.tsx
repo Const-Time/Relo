@@ -1023,6 +1023,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       ? displayModesInfo
       : null;
   const isVirtualTarget = Boolean(activeTarget?.capabilities.desktop?.is_virtual);
+  const useRetinaForWindowFit = Boolean(retina && (isVirtualTarget || retina.enabled));
   const savedSystemScale = useMemo(() => {
     void systemScalePolicyRev;
     if (
@@ -1292,7 +1293,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const handleSelectHostDisplayRes = (rawVal: string, explicitHiDpi?: boolean | null) => {
     if (!activeHost || !activeTarget || switchingDisplayRes) return;
     if (rawVal === "fit_window") {
-      if (retina) {
+      if (retina && useRetinaForWindowFit) {
         retina.onChange(true);
         return;
       }
@@ -2004,9 +2005,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       <div style={{ minWidth: 0 }}>
         <div style={{ fontSize: 12, fontWeight: 600 }}>{t("stage.retinaFit")}</div>
         <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
-          {retina.enabled && retina.limited
-            ? t("stage.retinaFitLimited")
-            : t("stage.retinaFitHint")}
+          {isVirtualTarget ? t("stage.retinaFitHint") : t("stage.retinaPhysicalHint")}
+          {retina.enabled && retina.limited && <div>{t("stage.retinaFitLimited")}</div>}
           {retina.enabled && retina.pixelPercent != null && (
             <div>{t("stage.retinaPixelRatio", { percent: retina.pixelPercent })}</div>
           )}
@@ -4175,7 +4175,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         activeTarget &&
                         activeTarget.id !== "all" &&
                         !isAllDisplaysTarget(activeTarget) &&
-                        !retina &&
+                        !useRetinaForWindowFit &&
                         onChangeFitWindowResolution && (
                           <div className="kr-pro-inline-row">
                             <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
@@ -4233,15 +4233,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       )}
 
-                      <div
-                        style={{
-                          fontSize: 10.5,
-                          color: "var(--accent-text)",
-                          lineHeight: 1.4,
-                        }}
-                      >
-                        {t("stage.scalePersistedHint")}
-                      </div>
+                      {(!retina?.enabled || isVirtualTarget) && (
+                        <div style={{ fontSize: 10.5, color: "var(--accent-text)", lineHeight: 1.4 }}>
+                          {t("stage.scalePersistedHint")}
+                        </div>
+                      )}
 
                       <div style={{ fontSize: 10.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
                         {t("stage.scaleShortcutHints")}
@@ -5020,7 +5016,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </div>
                         )}
 
-                        {!retina && onChangeFitWindowResolution && (
+                        {!useRetinaForWindowFit && onChangeFitWindowResolution && (
                           <div className="kr-pro-inline-row">
                             <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                               {t("stage.fitWindowResToggleLabel")}

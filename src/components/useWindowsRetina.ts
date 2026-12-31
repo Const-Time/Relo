@@ -5,23 +5,25 @@ import type { SavedDisplayResolutionPolicy } from "../utils/displayResolutionPol
 import {
   applyRetinaMode,
   createResizeQueue,
-  isWindowsVirtualScreen,
   largerThan4k,
   planRetinaMode,
   retinaDefault,
   retinaFrameMatches,
   retinaPixelPercent,
+  retinaTargetKey,
+  restoreRetinaMode,
   sameRetinaMode,
-  type RetinaDisplayDriver,
+  windowsDriver,
   type RetinaFrame,
   type RetinaMode,
   type RetinaViewport,
+  type WindowsScreenKind,
 } from "../utils/windowsRetina";
 
 interface Options {
   hostId: string;
   targetId: string;
-  eligible: boolean;
+  display: WindowsScreenKind | null;
   adaptive: boolean;
   connected: boolean;
   suspended: boolean;
@@ -45,47 +47,27 @@ function readPreference(key: string): boolean | null {
   }
 }
 
-function virtualDriver(hostId: string, targetId: string, current: () => boolean): RetinaDisplayDriver {
-  return {
-    async read() {
-      const info = await remoteApi.listRemoteDisplayModes(hostId, targetId);
-      if (info.target_id !== targetId || !info.current.every((v) => Number.isFinite(v) && v > 0)) {
-        throw new Error("VIRTUAL_DISPLAY_NO_OUTPUT");
-      }
-      return info;
-    },
-    async write(mode) {
-      // A reloaded IDD may change screen numbering. Recheck just before each
-      // write so the QEMU console never inherits a virtual-screen request.
-      const targets = await remoteApi.refreshHostTargets(hostId);
-      if (!current()) return;
-      if (!targets.some((t) => t.id === targetId && isWindowsVirtualScreen(t))) {
-        throw new Error("VIRTUAL_DISPLAY_NO_OUTPUT");
-      }
-      await remoteApi.setRemoteDisplayResolution(
-        hostId, targetId, mode.width, mode.height,
-        mode.scale === null ? null : mode.scale > 100, false, mode.scale
-      );
-    },
-  };
-}
-
 export function useWindowsRetina(options: Options) {
-  const { hostId, targetId, eligible, adaptive, connected, suspended, fullscreen,
+  const { hostId, targetId, display, adaptive, connected, suspended, fullscreen,
     view, reconnect, policy, savedScale, maxShortEdge } = options;
-  const key = `${hostId}::${targetId}`;
+  const session = `${hostId}::${targetId}`;
+  const key = display ? retinaTargetKey(session, display) : "";
+  const pending = useRef(Promise.resolve());
   const storageKey = "kuku.remote.windowsRetina.v1:" + key;
   const [preferences, setPreferences] = useState<Record<string, boolean>>({});
-  const saved = useMemo(() => eligible ? readPreference(storageKey) : null, [eligible, storageKey]);
+  const virtual = display === "virtual";
+  const saved = useMemo(() => virtual ? readPreference(storageKey) : null, [virtual, storageKey]);
   // Decide once per monitor. A drag from a Retina screen to a 1x screen
   // should still update Windows, even though the new screen has a lower DPR.
-  const auto = useMemo(() => eligible && retinaDefault({
+  const auto = useMemo(() => virtual && retinaDefault({
     width: window.screen.width, height: window.screen.height, dpr: window.devicePixelRatio || 1,
-  }, policy, savedScale), [eligible, key, policy, savedScale]);
-  const [manualScreens, setManualScreens] = useState<Set<string>>(() => new Set());
-  const preference = preferences[key] ?? saved;
-  const disabledByUser = eligible && (preference === false || manualScreens.has(key));
-  const enabled = eligible && adaptive && !disabledByUser && (preference ?? auto);
+  }, policy, savedScale), [virtual, key, policy, savedScale]);
+  // Changing a real display affects anyone at the host. Require an explicit
+  // opt-in per session, independent of any virtual display with the same ID.
+  const [sessionOverrides, setSessionOverrides] = useState<Record<string, boolean>>({});
+  const preference = sessionOverrides[key] ?? preferences[key] ?? saved;
+  const disabledByUser = virtual && preference === false;
+  const enabled = !!display && adaptive && (preference ?? auto);
   const latest = useRef(options);
   latest.current = options;
   const [limitedKey, setLimitedKey] = useState("");
@@ -101,15 +83,15 @@ export function useWindowsRetina(options: Options) {
   }, [key, connected, reconnect]);
 
   function setEnabled(value: boolean, restore = false, temporary = false) {
-    if (!eligible || (enabled && value)) return;
+    if (!display || (enabled && value)) return;
     cancel.current?.();
-    setManualScreens((prev) => {
-      const next = new Set(prev);
-      if (temporary && !value) next.add(key);
-      else next.delete(key);
+    setSessionOverrides((prev) => {
+      const next = { ...prev };
+      if (!virtual || temporary) next[key] = value;
+      else delete next[key];
       return next;
     });
-    if (!temporary) {
+    if (virtual && !temporary) {
       setPreferences((prev) => ({ ...prev, [key]: value }));
       try {
         window.localStorage.setItem(storageKey, value ? "on" : "off");
@@ -127,8 +109,9 @@ export function useWindowsRetina(options: Options) {
       cancel.current = () => { cancelled = true; };
       const current = () => !cancelled && latest.current.hostId === hostId &&
         latest.current.targetId === targetId && latest.current.connected &&
-        latest.current.eligible && !latest.current.suspended;
-      void virtualDriver(hostId, targetId, current).write(before).then(() => {
+        latest.current.display === display && !latest.current.suspended;
+      const driver = windowsDriver(remoteApi, hostId, targetId, display, current, pending);
+      void restoreRetinaMode(driver, display, before, current).then(() => {
         if (!current()) return;
         latest.current.onApplied();
         void remoteApi.refreshHostTargets(hostId).catch(() => {});
@@ -137,11 +120,19 @@ export function useWindowsRetina(options: Options) {
     }
   }
 
+  // Keyboard zoom and trackpad gestures can leave adaptive mode without
+  // going through the toolbar. Release the physical override in that case too.
+  useEffect(() => {
+    if (display === "physical" && preference && !adaptive && connected && !suspended) {
+      setEnabled(false, true);
+    }
+  }, [display, key, preference, adaptive, connected, suspended]);
+
   useEffect(() => {
     if (!connected) {
       original.current.clear();
       compatibility.current.clear();
-      setManualScreens((prev) => prev.size ? new Set() : prev);
+      setSessionOverrides({});
       setLimitedKey("");
       setStreamHint(null);
     }
@@ -149,14 +140,15 @@ export function useWindowsRetina(options: Options) {
 
   useEffect(() => {
     setStreamHint(null);
-    if (!enabled || !connected || suspended) return;
+    if (!display || !enabled || !connected || suspended) return;
     let disposed = false;
     let debounce: number | undefined;
     let watchdog: number | undefined;
     let last: RetinaMode | null = null;
+    let lastCap: number | null = null;
     const visible = () => !disposed && document.visibilityState !== "hidden" &&
       latest.current.hostId === hostId && latest.current.targetId === targetId &&
-      latest.current.eligible && latest.current.adaptive &&
+      latest.current.display === display && latest.current.adaptive &&
       latest.current.connected && !latest.current.suspended;
     const queue = createResizeQueue<RetinaViewport>(async (viewport, isLatest) => {
       const current = () => visible() && isLatest();
@@ -164,24 +156,29 @@ export function useWindowsRetina(options: Options) {
       const cap = latest.current.maxShortEdge;
       const mode = planRetinaMode(viewport, cap, compatibility.current.has(key));
       if (!mode) return;
-      const driver = virtualDriver(hostId, targetId, current);
-      let readOk = false;
-      const remember = (before: RetinaMode) => {
-        readOk = true;
+      const driver = windowsDriver(remoteApi, hostId, targetId, display, current, pending);
+      let attemptedNative = false;
+      const remember = (before: RetinaMode, planned: RetinaMode) => {
+        attemptedNative = largerThan4k(planned.width, planned.height);
+        // Release dual AVC only if the monitor actually offers a >4K timing.
+        if (attemptedNative) setStreamHint({ key, native: true });
         if (!original.current.has(key)) original.current.set(key, before);
       };
+      const apply = (request: RetinaMode) => applyRetinaMode(
+        driver, viewport, request, current, remember,
+        display === "physical" ? { maxShortEdge: cap, compatibility: compatibility.current.has(key) } : undefined
+      );
       let applied: RetinaMode | null;
       try {
-        applied = await applyRetinaMode(driver, viewport, mode, current, remember);
+        applied = await apply(mode);
       } catch (error) {
-        if (!current() || !readOk || String(error).includes("VIRTUAL_DISPLAY_NO_OUTPUT") ||
-            !largerThan4k(mode.width, mode.height) ||
+        if (!current() || !attemptedNative || /VIRTUAL_DISPLAY_NO_OUTPUT|HIDPI_MODE_UNAVAILABLE/.test(String(error)) ||
             compatibility.current.has(key)) throw error;
         compatibility.current.add(key);
         const smaller = planRetinaMode(viewport, cap, true);
         if (!smaller) throw error;
         last = smaller;
-        applied = await applyRetinaMode(driver, viewport, smaller, current, remember);
+        applied = await apply(smaller);
       }
       if (!applied || !current()) return;
       const limited = !sameRetinaMode(applied, mode) ||
@@ -204,8 +201,8 @@ export function useWindowsRetina(options: Options) {
         watchdog = window.setTimeout(() => {
           if (!current()) return;
           const frame = latest.current.stream;
-          const matches = retinaFrameMatches(applied, frame, key);
-          const received = frame.sessionKey === key ? `${frame.w}x${frame.h}` : "pending";
+          const matches = retinaFrameMatches(applied, frame, session);
+          const received = frame.sessionKey === session ? `${frame.w}x${frame.h}` : "pending";
           logDiag(matches ? "info" : "warn", "video.retina",
             `applied=${applied.width}x${applied.height} received=${received} fallback=${!matches}`);
           if (matches) return;
@@ -234,10 +231,9 @@ export function useWindowsRetina(options: Options) {
         if (!visible()) return;
         const { view, maxShortEdge } = latest.current;
         const mode = planRetinaMode(view, maxShortEdge, compatibility.current.has(key));
-        if (!mode || sameRetinaMode(last, mode)) return;
+        if (!mode || (sameRetinaMode(last, mode) && lastCap === maxShortEdge)) return;
         last = mode;
-        // Release dual AVC before asking Windows for a mode larger than 4K.
-        if (largerThan4k(mode.width, mode.height)) setStreamHint({ key, native: true });
+        lastCap = maxShortEdge;
         window.clearTimeout(watchdog);
         void queue.schedule(view);
       }, 380);
@@ -259,7 +255,7 @@ export function useWindowsRetina(options: Options) {
       if (cancel.current === stop) cancel.current = null;
       if (reschedule.current === schedule) reschedule.current = null;
     };
-  }, [enabled, connected, suspended, reconnect, key, hostId, targetId]);
+  }, [enabled, connected, suspended, reconnect, key, session, display, hostId, targetId]);
 
   // Reuse the stage's measured content box. Keep the same RPC queue across
   // fullscreen transitions, monitor/DPR changes and quality-limit changes.
@@ -269,7 +265,7 @@ export function useWindowsRetina(options: Options) {
 
   const active = enabled && connected && !suspended;
   const hint = active && streamHint?.key === key ? streamHint : null;
-  const pixelPercent = active ? retinaPixelPercent(view, options.stream, key) : null;
+  const pixelPercent = active ? retinaPixelPercent(view, options.stream, session) : null;
   return {
     enabled, disabledByUser, setEnabled, pixelPercent,
     limited: limitedKey === key || (pixelPercent !== null && pixelPercent < 100),

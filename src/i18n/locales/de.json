@@ -1225,6 +1225,7 @@
     "fitWindowResToggleLabel": "Fensterauflösung (1:1)",
     "retinaFit": "Retina-Anpassung",
     "retinaFitHint": "Virtuelle Auflösung und Windows-Skalierung ans Fenster anpassen, bis zu 5K.",
+    "retinaPhysicalHint": "Passt Auflösung und Windows-Skalierung des physischen Monitors im unterstützten Bereich ans Fenster an. Beim Ausschalten werden die Werte zurückgesetzt.",
     "retinaPixelRatio": "Das Video hat pro Seite etwa {percent}% der für dieses Fenster benötigten Pixel.",
     "retinaNativeHint": "Über 4K hat die native Auflösung Vorrang. Bei 4K oder weniger gilt wieder deine 4:4:4-Einstellung.",
     "retinaFitLimited": "An Geräte- und Qualitätsgrenzen angepasst.",

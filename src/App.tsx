@@ -1,5 +1,5 @@
 import { DecisionDialog } from "./components/DecisionDialog";
-import { isWindowsVirtualScreen, shouldUseRetinaText } from "./utils/windowsRetina";
+import { retinaDisplayForController, retinaTargetKey, shouldUseRetinaText } from "./utils/windowsRetina";
 import {
   buildUpdatedDesktopUnlockPreference,
   isDesktopUnlockHostKind,
@@ -7442,10 +7442,16 @@ export default function App() {
       return false;
     }
   }, [textPrefKey, retinaTextOverrides]);
-  const activeRetinaKey = activeHostConnected && activeTarget && isWindowsVirtualScreen(activeTarget)
-    ? `${activeHostId}::${activeTarget.id}` : "";
+  const retinaDisplay = activeTarget && retinaDisplayForController(activeTarget, {
+    platform: flavorInfo?.os_platform || desktopPermissions?.platform || navigator.platform,
+    mobile: isNativeMobilePlatform(),
+    web: isWebControllerRuntime(),
+    fitTarget: stageShortcutPrefs.fitWindowDisplayTarget,
+  });
+  const activeRetinaKey = activeHostConnected && activeTarget && retinaDisplay
+    ? retinaTargetKey(`${activeHostId}::${activeTarget.id}`, retinaDisplay) : "";
   const preferNativeRetina = !!activeRetinaKey && stageStreamHint.retinaNativeKey === activeRetinaKey;
-  // WKWebView can composite a single 5K VideoFrame directly in Canvas2D.
+  // WKWebView and WebView2 can composite a single 5K VideoFrame directly in Canvas2D.
   // Keep WebGL for dual-AVC chroma reconstruction and hybrid tiles. A live
   // MediaRecorder must keep the same canvas until its recording ends.
   const [recordingSurface, setRecordingSurface] = useState<boolean | null>(null);
@@ -23044,6 +23050,7 @@ export default function App() {
       <RemoteStageView
       t={t}
       isMobile={isStageMobile}
+      retinaDisplay={retinaDisplay}
       account={account}
       cloudEnabled={cloudEnabled}
       singleWindowMode={singleWindow}

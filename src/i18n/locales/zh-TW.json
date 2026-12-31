@@ -1225,6 +1225,7 @@
     "fitWindowResToggleLabel": "符合視窗解析度 (1:1)",
     "retinaFit": "Retina 自動調整",
     "retinaFitHint": "依視窗調整虛擬螢幕解析度與 Windows 縮放，最高 5K。",
+    "retinaPhysicalHint": "本次連線依視窗大小調整實體螢幕解析度與 Windows 縮放，僅使用螢幕支援的設定。關閉後還原。",
     "retinaPixelRatio": "影片每邊的像素數約為視窗所需的 {percent}%。",
     "retinaNativeHint": "超過 4K 時優先保留原生解析度。縮回 4K 後恢復原有的 4:4:4 設定。",
     "retinaFitLimited": "已依裝置與畫質限制調整。",

@@ -1224,6 +1224,7 @@
     "fitWindowResToggleLabel": "适应窗口分辨率 (1:1)",
     "retinaFit": "Retina 自动适配",
     "retinaFitHint": "随窗口调整虚拟屏分辨率和 Windows 缩放，最高 5K。",
+    "retinaPhysicalHint": "本次连接按窗口大小调整实体屏分辨率和 Windows 缩放，仅使用显示器支持的档位。关闭后恢复。",
     "retinaPixelRatio": "视频每边的像素数约为窗口所需的 {percent}%。",
     "retinaNativeHint": "超过 4K 时优先保留原生分辨率。缩回 4K 后恢复原有的 4:4:4 设置。",
     "retinaFitLimited": "已按当前设备和画质上限调整。",

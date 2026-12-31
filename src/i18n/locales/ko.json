@@ -1225,6 +1225,7 @@
     "fitWindowResToggleLabel": "창 해상도 맞춤 (1:1)",
     "retinaFit": "Retina 자동 맞춤",
     "retinaFitHint": "창 크기에 맞게 가상 화면 해상도와 Windows 배율을 조정합니다(최대 5K).",
+    "retinaPhysicalHint": "실제 모니터가 지원하는 해상도와 Windows 배율을 창에 맞춥니다. 끄면 원래 설정으로 돌아갑니다.",
     "retinaPixelRatio": "영상의 가로와 세로 픽셀 수는 창에 필요한 수의 약 {percent}%입니다.",
     "retinaNativeHint": "4K를 초과하면 기본 해상도가 우선합니다. 4K 이하로 줄이면 기존 4:4:4 설정이 복원됩니다.",
     "retinaFitLimited": "기기와 화질 한도에 맞게 조정했습니다.",
